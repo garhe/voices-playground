@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
-import { DEFAULT_EXPRESSION_TAG_LISTS, expressionTagListsSchema, expressionTagRules } from '../shared/scriptExpressionTags';
+import { CALLCENTER_TONE_STYLE_REQUIRED, callcenterAgentTonesSchema, DEFAULT_EXPRESSION_TAG_LISTS,
+  expressionTagListsSchema, expressionTagRules, withoutCallcenterToneTags } from '../shared/scriptExpressionTags';
 import {
-  MAX_SCRIPT_BRIEF_LENGTH, MAX_SCRIPT_STYLE_LENGTH, MAX_SCRIPT_UTTERANCES, SCRIPT_EXPORT_BATCH_SIZE,
-  scriptBriefFormat, scriptBriefImprovementSchema, scriptBriefSuggestionSchema, scriptExportSchema,
+  MAX_SCRIPT_AUDIO_HOURS, MAX_SCRIPT_BRIEF_LENGTH, MAX_SCRIPT_STYLE_LENGTH, MAX_SCRIPT_UTTERANCES, SCRIPT_EXPORT_BATCH_SIZE, SCRIPT_MS_PER_HOUR,
+  DEFAULT_SCRIPT_ID_SETTINGS, scriptAudioMs, scriptIdSettingsSchema,
+  scriptBriefFormat, scriptBriefImprovementSchema, scriptBriefSuggestionSchema, scriptRunExportSchema,
   scriptFileName, scriptFileText, scriptGenerationSchema, type ScriptExportResult,
   type ScriptExportFormat, type ScriptGenerationStatus, type ScriptLocaleOption,
 } from '../shared/scriptGeneration';
@@ -12,12 +14,15 @@ import { resultLocale } from './scriptGenerationProgress';
 import { deleteBriefTemplate, loadBriefTemplates, loadDefaultBrief, saveBriefTemplate, saveDefaultBrief, updateBriefTemplate, MAX_TEMPLATE_NAME_LENGTH, type BriefTemplate } from './scriptBriefTemplates';
 import { ScriptTags } from './ScriptTags';
 import { RecordingScript } from './RecordingScript';
+import { ScriptReview } from './ScriptReview';
+import { SpontaneousRecording } from './SpontaneousRecording';
+import { loadDefaultScriptLocales, saveDefaultScriptLocales } from './scriptLocaleDefaults';
+import { defaultCallcenterTones, loadCallcenterToneDraft, MAX_CALLCENTER_TONE_DRAFT_LENGTH, parseTagNames,
+  saveCallcenterToneDraft } from './callcenterToneDefaults';
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : 'Unexpected script generation error.';
 const defaultStyleTags = DEFAULT_EXPRESSION_TAG_LISTS.styles.join(', ');
 const defaultSoundTags = DEFAULT_EXPRESSION_TAG_LISTS.sounds.join(', ');
-const parseTagNames = (draft: string) => draft.split(/[,\n]/).map(name => name.trim()).filter(Boolean)
-  .map(name => name.replace(/^\[([^\[\]]+)\]$/, '$1'));
 export const DEFAULT_SCRIPT_LOCALES = [
   'en-US', 'fr-FR', 'zh-HK', 'zh-CN', 'vi-VN', 'fil-PH', 'de-DE', 'id-ID', 'it-IT', 'ja-JP',
   'ko-KR', 'ms-MY', 'es-MX', 'th-TH', 'tr-TR',
@@ -47,9 +52,26 @@ const DELIVERY_RULES = `2. **Spoken hesitations:** Use local fillers or pauses w
 3. **Synthetic PII & Digit Formatting:** Use realistic localized dummy names, dates, street addresses, and full phone numbers; vary them across calls and never use \`Juniper\`, \`晴禾\`, or \`10/15/2026\`. Write ALL numbers, including dates, addresses, phone numbers, and durations, as **digits**.
 4. **Colloquial Delivery:** Use short clauses and natural softeners. Keep the target language primary. In every locale, use what a local agent would actually say on the phone, not a formal translation. Mix in English words or acronyms where locals naturally do, e.g., email, booking, WhatsApp, invoice, meeting, package, ID, ATM, SMS, or QR. Prefer local equivalents when they sound more natural. No term is mandatory.`;
 
-export const DEFAULT_SCRIPT_BRIEF = `Script style: Customer_Services\n\n${CUSTOMER_SERVICE_SCENARIOS}\n${FORMAT}\n${DELIVERY_RULES}`;
+export const CUSTOMER_SERVICE_SCRIPT_BRIEF = `Script style: Customer_Services\n\n${CUSTOMER_SERVICE_SCENARIOS}\n${FORMAT}\n${DELIVERY_RULES}`;
+export const EMOTION_STYLE_SCRIPT_BRIEF = `Script style: Emotion_Style
+Speakers: 1
+
+Write an Emotion/Style script for one expressive speaker in the target language.
+Create relatable conversations someone in the target locale might actually have with a friend, relative, coworker, or neighbor. Draw on ordinary situations such as changing dinner plans, running late, forgetting something at home, clearing up a misunderstanding, or sharing good news. Vary the topics across lines rather than within a line. Each utterance should make sense on its own: give just enough context to tell what happened or what the speaker wants, and keep every follow-up connected to that same situation. This is not limited to customer-service calls.
+
+Let emotion come from what just happened, not from an exaggerated premise or a tag pasted onto generic wording. Strong reactions should feel earned, and smaller moments can still be clearly expressive. Use specific, spoken wording, idiomatic interjections, rhythm and punctuation. If the delivery shifts, the next beat should be a believable reaction, clarification, or next step in the same moment.
+
+Use the enabled expression-tag rules to produce [tag] spoken content. Treat the editable style and optional sound lists as suggestions, not a closed vocabulary. For similar expressions, choose one familiar label and reuse it consistently; for example, use either [determined] or [firm], not both for the same tone. Make at least half the utterances short passages with two or more distinct style tags. Keep the setup and reaction together on one line. Let a tag carry across short fragments until delivery genuinely shifts, then add a new tag at that beat. For example, a funny story can build from [chuckling] to [laughing_harder] to [bursts_out_laughing] as the punchline lands. Use underscores in multiword tags. Use optional sounds only where they fit naturally. Keep the delivery believable rather than constantly shouting or adding exclamation marks.
+
+Vary situations, sentence lengths, emotional intensity and vocabulary. Write spoken dialogue from everyday life or a novel, using natural local conversational phrasing rather than literary narration or formal written prose. Use idiomatic contractions or particles where appropriate, without forcing slang or fillers. Use locally natural speech, not literal translations. All lines must be performable by the same single speaker. Do not write another speaker's replies.
+
+Give the speaker a range of vocal deliveries, not just emotions. Build some moments around a mutter, stammer, brief shout, drawl, or other delivery that fits what is happening. Keep audible interjections in the spoken text. Use locally natural ways to hush someone, get their attention, or react with surprise, rather than copying “Shh”, “Psst”, “OMG”, or “天啊” across languages. Use punctuation as a delivery cue: “...” or “…” for a pause, “?!” for disbelief, and “!!!” for an occasional strong burst. Use the forms and spacing that feel natural in the target locale; don't force them into every line.
+
+Follow the form's utterance count, or batch size when an audio-hours target is set. Return only spoken content and enabled tags: no IDs, numbering, headers, speaker labels, markdown or stage directions. The app supplies IDs. Use fictional details only.`;
+export const DEFAULT_SCRIPT_BRIEF = EMOTION_STYLE_SCRIPT_BRIEF;
 export const BUILT_IN_BRIEF_TEMPLATES = [
-  { name: 'customer_services', prompt: DEFAULT_SCRIPT_BRIEF },
+  { name: 'Emotion/Style script', prompt: DEFAULT_SCRIPT_BRIEF },
+  { name: 'customer_services', prompt: CUSTOMER_SERVICE_SCRIPT_BRIEF },
 ] as const satisfies readonly BriefTemplate[];
 
 export function extractScriptStyle(brief: string): string {
@@ -63,30 +85,56 @@ export function extractScriptStyle(brief: string): string {
 }
 const runPath = '/api/script-generation/run';
 
-export function ScriptGeneration({ request, active, connected, speechConfigured, deployment, onConfigure }: {
+export function ScriptGeneration({ request, active, connected, speechConfigured, deployment, onConfigure, onShowDetails }: {
   request: AppRequest;
   active: boolean;
   connected?: boolean;
   speechConfigured?: boolean;
   deployment?: string;
   onConfigure: (target: AzureSettingsTarget) => void;
+  onShowDetails: (id: string) => void;
 }) {
   const [selection, setSelection] = useState<string[]>();
+  const defaultLocales = useRef<string[] | undefined>(undefined);
+  const [localeDefaultMessage, setLocaleDefaultMessage] = useState<{ text: string; error?: true }>();
   const [catalog, setCatalog] = useState<ScriptLocaleOption[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const catalogRequest = useRef<AbortController>(undefined);
   const [localeSearch, setLocaleSearch] = useState('');
   const [localeError, setLocaleError] = useState('');
   const [styleOverride, setStyleOverride] = useState<string>();
-  const [utteranceCount, setUtteranceCount] = useState('16');
+  const [utteranceCount, setUtteranceCount] = useState('');
+  const [totalAudioHours, setTotalAudioHours] = useState('');
   const [expressionTags, setExpressionTags] = useState(true);
+  const [excludeCallcenterTones, setExcludeCallcenterTones] = useState(false);
+  const [callcenterToneDraft, setCallcenterToneDraft] = useState(defaultCallcenterTones);
+  const [savedCallcenterToneDraft, setSavedCallcenterToneDraft] = useState(defaultCallcenterTones);
+  const [callcenterToneNotice, setCallcenterToneNotice] = useState<{ text: string; error?: true }>();
+  useEffect(() => {
+    try {
+      const saved = loadCallcenterToneDraft(window.localStorage);
+      if (saved !== undefined) {
+        setCallcenterToneDraft(saved);
+        setSavedCallcenterToneDraft(saved);
+      }
+    } catch {
+      setCallcenterToneNotice({ text: 'Saved tones could not be loaded. The built-in list is shown instead.', error: true });
+    }
+  }, []);
+  const callcenterTones = callcenterAgentTonesSchema.safeParse(parseTagNames(callcenterToneDraft));
+  const callcenterToneFieldId = useId();
   const [styleTags, setStyleTags] = useState(defaultStyleTags);
   const [soundTags, setSoundTags] = useState(defaultSoundTags);
   const tagLists = expressionTagListsSchema.safeParse({ styles: parseTagNames(styleTags), sounds: parseTagNames(soundTags) });
+  const generationTagLists = tagLists.success
+    ? (excludeCallcenterTones && callcenterTones.success ? withoutCallcenterToneTags(tagLists.data, callcenterTones.data) : tagLists.data)
+    : undefined;
   const [prompt, setPrompt] = useState(DEFAULT_SCRIPT_BRIEF);
   const briefFormat = scriptBriefFormat(prompt, true);
   const effectiveUtteranceCount = briefFormat.utteranceCount ?? utteranceCount;
-  const [workspace, setWorkspace] = useState<'generate' | 'tags' | 'recording'>('generate');
+  const hasAudioTarget = totalAudioHours.trim().length > 0;
+  const [workspace, setWorkspace] = useState<'generate' | 'tags' | 'recording' | 'review' | 'spontaneous'>('generate');
+  const [reviewBusy, setReviewBusy] = useState(false);
   const [defaultBrief, setDefaultBrief] = useState<string | null>(null);
   const [selectedTemplate, setSelectedTemplate] = useState<string>(BUILT_IN_BRIEF_TEMPLATES[0].name);
   const [customTemplates, setCustomTemplates] = useState<BriefTemplate[]>([]);
@@ -97,6 +145,8 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
   const [templateError, setTemplateError] = useState('');
   useEffect(() => {
     const errors: string[] = [];
+    try { defaultLocales.current = loadDefaultScriptLocales(window.localStorage); }
+    catch { setLocaleDefaultMessage({ text: 'Saved locale defaults could not be loaded. Built-in defaults will be used.', error: true }); }
     try { setCustomTemplates(loadBriefTemplates(window.localStorage)); }
     catch { errors.push('Saved templates could not be loaded. Built-in templates are still available.'); }
     try {
@@ -118,6 +168,10 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
   const [suggestion, setSuggestion] = useState('');
   const [improvementError, setImprovementError] = useState('');
   const [directory, setDirectory] = useState('');
+  const [fileName, setFileName] = useState('Emotion_Style');
+  const [idPattern, setIdPattern] = useState(DEFAULT_SCRIPT_ID_SETTINGS.idPattern);
+  const [idStart, setIdStart] = useState(DEFAULT_SCRIPT_ID_SETTINGS.idStart);
+  const ids = scriptIdSettingsSchema.safeParse({ idPattern, idStart });
   const [runStatus, setRunStatus] = useState<ScriptGenerationStatus>();
   const [statusError, setStatusError] = useState('');
   const [commandPending, setCommandPending] = useState(false);
@@ -130,7 +184,13 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
   const [busy, setBusy] = useState<'improve' | 'save'>();
   const regeneration = preview?.regeneration;
   const isRegenerating = regeneration?.state === 'running';
-  const scripts = preview?.results.flatMap(result => 'script' in result ? [result.script] : []) ?? [];
+  const previewResults = preview ? preview.input.locales.flatMap(locale => {
+    const result = preview.results.find(result => resultLocale(result) === locale);
+    const partial = preview.progress?.[locale]?.script;
+    return result ? [result] : partial ? [{ script: partial }] : [];
+  }) : [];
+  const scripts = previewResults.flatMap(result => 'script' in result ? [result.script] :
+    preview?.progress?.[result.locale]?.script ? [preview.progress[result.locale].script] : []);
   const previewIsGenerating = preview?.state === 'running' || preview?.state === 'pausing' ||
     preview?.state === 'stopping' || preview?.state === 'cancelling';
   const runStateLabel = preview
@@ -153,7 +213,7 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
   const locales = selection ?? [];
   const readyToImprove = !!connected && !!deployment && !!prompt.trim();
   const readyToGenerate = !!connected && !!deployment && !!speechConfigured && !catalogLoading && !localeError;
-  const unavailable = !runStatus || !!statusError || runStatus.textBusy || !!busy || commandPending;
+  const unavailable = !runStatus || !!statusError || runStatus.textBusy || !!busy || commandPending || reviewBusy;
   const canRegenerate = !unavailable && readyToGenerate && !isRegenerating && (!previewIsGenerating || preview?.state === 'running');
   const controlsDisabled = unavailable || previewIsGenerating || isRegenerating;
 
@@ -195,7 +255,8 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
       if (signal.aborted) return;
       const available = new Set(options.map(option => option.value));
       setCatalog(options);
-      setSelection(previous => (previous ?? DEFAULT_SCRIPT_LOCALES).filter(code => available.has(code)));
+      const saved = defaultLocales.current?.filter(code => available.has(code));
+      setSelection(previous => (previous ?? (saved?.length ? saved : DEFAULT_SCRIPT_LOCALES)).filter(code => available.has(code)));
     } catch (error) {
       if (!signal.aborted) { setCatalog([]); setLocaleError(errorText(error)); }
     } finally { if (!signal.aborted) setCatalogLoading(false); }
@@ -282,14 +343,14 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
     finally { setBusy(undefined); }
   }
 
-  async function runCommand(url: string, payload: unknown) {
+  async function runCommand(url: string, payload: unknown, onError: (message: string) => void = setGenerationError) {
     if (command.current.pending) return;
     command.current.pending = true;
     command.current.revision++;
     setCommandPending(true);
     setGenerationError('');
     try { setRunStatus(await request<ScriptGenerationStatus>(url, payload)); }
-    catch (error) { setGenerationError(errorText(error)); }
+    catch (error) { onError(errorText(error)); }
     finally {
       command.current.pending = false;
       setCommandPending(false);
@@ -300,13 +361,22 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
     event.preventDefault();
     if (!readyToGenerate || controlsDisabled) return;
     setGenerationError('');
+    if (!callcenterTones.success) {
+      setGenerationError(callcenterTones.error.issues[0].message);
+      return;
+    }
     if (expressionTags && !tagLists.success) {
       setGenerationError('Fix the tag lists before generating.');
       return;
     }
+    const countText = String(effectiveUtteranceCount).trim();
     const input = scriptGenerationSchema.safeParse({
-      locales, style, speakers: 1, agentOnly: true, utteranceCount: Number(effectiveUtteranceCount),
-      prompt, expressionTags, consent: true,
+      locales, style, speakers: 1, oneSpeaker: true,
+      prompt, expressionTags, allowAdditionalTags: true, consent: true,
+      ...(excludeCallcenterTones ? { excludeCallcenterTones } : {}),
+      callcenterAgentTones: callcenterTones.data,
+      ...(countText ? { utteranceCount: Number(countText) } : {}),
+      ...(hasAudioTarget ? { totalAudioHours: Number(totalAudioHours) } : {}),
       ...(expressionTags && tagLists.success ? { expressionTagLists: tagLists.data } : {}),
     });
     if (!input.success) { setGenerationError(input.error.issues[0].message); return; }
@@ -329,9 +399,10 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
     const results: ScriptExportResult = [];
     try {
       for (let index = 0; index < scripts.length; index += SCRIPT_EXPORT_BATCH_SIZE) {
-        const input = scriptExportSchema.parse({
+        const input = scriptRunExportSchema.parse({
           directory: directory.trim().replace(/^"(.*)"$/, '$1'), style: preview.input.style, speakers: preview.input.speakers,
-          scripts: scripts.slice(index, index + SCRIPT_EXPORT_BATCH_SIZE),
+          runId: preview.id, locales: scripts.slice(index, index + SCRIPT_EXPORT_BATCH_SIZE).map(script => script.locale),
+          fileName, ids: { idPattern, idStart },
           ...(exportFormat === 'xlsx' ? { format: exportFormat } : {}),
         });
         results.push(...await request<ScriptExportResult>('/api/script-generation/save', input));
@@ -345,19 +416,24 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
     <div className="page-title"><h1>Script Generation</h1></div>
     <div className="button-row" role="group" aria-label="Script Generation workspace">
       <button type="button" className={workspace === 'generate' ? 'primary' : 'secondary'} aria-pressed={workspace === 'generate'}
-        onClick={() => setWorkspace('generate')}>Agent only test script generation</button>
+        onClick={() => setWorkspace('generate')}>One speaker script</button>
       <button type="button" className={workspace === 'tags' ? 'primary' : 'secondary'} aria-pressed={workspace === 'tags'}
         onClick={() => setWorkspace('tags')}>Script tags</button>
       <button type="button" className={workspace === 'recording' ? 'primary' : 'secondary'} aria-pressed={workspace === 'recording'}
-        onClick={() => setWorkspace('recording')}>Recording format script</button>
+        onClick={() => setWorkspace('recording')}>Callcenter turns script</button>
+      <button type="button" className={workspace === 'spontaneous' ? 'primary' : 'secondary'} aria-pressed={workspace === 'spontaneous'}
+        onClick={() => setWorkspace('spontaneous')}>Spontaneous recording</button>
+      <button type="button" className={workspace === 'review' ? 'primary' : 'secondary'} aria-pressed={workspace === 'review'}
+        onClick={() => setWorkspace('review')}>Script review</button>
     </div>
+    <p className="hint script-history-notice">Request details, including script text, are saved locally. Open Request history in the sidebar to review or delete them.</p>
     <div className="script-tag-workspace" hidden={workspace !== 'tags'}>
       <ScriptTags request={request} tagLists={tagLists.success ? tagLists.data : undefined}
         styleTags={styleTags} soundTags={soundTags}
         tagListsError={tagLists.success ? undefined : tagLists.error.issues[0]?.message}
         onStyleTagsChange={setStyleTags} onSoundTagsChange={setSoundTags}
         onResetTagLists={() => { setStyleTags(defaultStyleTags); setSoundTags(defaultSoundTags); }}
-        canAdd={!!connected && !!deployment} azureBusy={previewIsGenerating || isRegenerating || !!textRequest || busy === 'improve'}
+        canAdd={!!connected && !!deployment} azureBusy={previewIsGenerating || isRegenerating || !!textRequest || busy === 'improve' || reviewBusy}
         onConfigure={() => onConfigure(connected ? 'azure-text' : 'azure-openai')} />
     </div>
     <div className="script-generation" hidden={workspace !== 'generate'}>
@@ -374,7 +450,7 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
         <h2>01 · Script brief</h2>
         <p className="muted">Generate an original script for each selected language and accent. The app adds utterance IDs such as <code>en-US_00001</code> in the preview and export; don't request IDs in the brief.</p>
         <fieldset disabled={!!busy || previewIsGenerating || isRegenerating}>
-          <div className="filter-bar script-brief-controls">
+          <div className="filter-bar script-brief-controls one-speaker-controls">
             <label>Content brief template<select value={selectedTemplate} onChange={event => chooseTemplate(event.target.value)}>
               {defaultBrief !== null && <option value="">My default brief</option>}
               <optgroup label="Built-in templates">
@@ -388,32 +464,72 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
               onChange={event => { setStyleOverride(event.target.value); clearImprovement(); }}
               onBlur={event => { if (!event.target.value.trim()) setStyleOverride(undefined); }}
               maxLength={MAX_SCRIPT_STYLE_LENGTH} placeholder="e.g. Warm documentary narration" /></label>
-            <label>Utterances per locale<input required type="number" min={1} max={MAX_SCRIPT_UTTERANCES}
+            <label className="script-utterance-count">{hasAudioTarget ? 'Utterances per batch' : 'Utterances per locale'}<input required={!hasAudioTarget} type="number" min={1} max={MAX_SCRIPT_UTTERANCES}
               value={effectiveUtteranceCount} readOnly={briefFormat.utteranceCount !== undefined}
+              placeholder={hasAudioTarget ? 'Auto' : 'Enter a count'}
               onChange={event => setUtteranceCount(event.target.value)} />
               {briefFormat.utteranceCount !== undefined && <small>From content brief</small>}</label>
-            <label>Expression tags<select value={expressionTags ? 'on' : 'off'} onChange={event => setExpressionTags(event.target.value === 'on')}>
+            <label className="script-audio-target">Recording audio hours per language (optional)<input type="number" min={0.01} max={MAX_SCRIPT_AUDIO_HOURS} step="any"
+              value={totalAudioHours} onChange={event => setTotalAudioHours(event.target.value)} placeholder="e.g. 0.1" /></label>
+            <label className="script-expression-tags">Expression tags<select value={expressionTags ? 'on' : 'off'} onChange={event => setExpressionTags(event.target.value === 'on')}>
               <option value="on">On</option><option value="off">Off</option>
             </select></label>
+            <label className="script-callcenter-tone-mode">Callcenter agent tones filter<select
+              value={excludeCallcenterTones ? 'exclude' : 'include'} onChange={event => setExcludeCallcenterTones(event.target.value === 'exclude')}>
+              <option value="include">Include</option><option value="exclude">Exclude</option>
+            </select></label>
           </div>
-          {briefFormat.error ? <p className="error-text" role="alert">{briefFormat.error}</p> :
-            <small className="muted">One speaker only: the Agent. Set an exact utterance count in the brief (e.g. <code>Utterances: 24</code>), or use the form setting.</small>}
+          {briefFormat.error && <p className="error-text" role="alert">{briefFormat.error}</p>}
           {briefEdited && <small>Unsaved brief edits. {selectedCustomTemplate ? 'Update the selected template or save a new template to reuse them later.' : 'Save a new template to reuse them later.'}</small>}
           <label>Content brief<textarea required rows={4} maxLength={MAX_SCRIPT_BRIEF_LENGTH} value={prompt}
             onChange={event => { setPrompt(event.target.value); setTemplateStatus(''); clearImprovement(); }}
             placeholder="Describe the scenario, tone and topics. For example: A customer calls to reschedule a delivery. Confirm the new date and explain the next steps." /></label>
-          {expressionTags && <details className="script-preview">
-            <summary>Expression tags applied: one style tag per sentence</summary>
+          <details className="script-preview">
+            <summary>{expressionTags ? 'Expression tags applied: add tags where delivery changes' : 'Expression tags off: edit Callcenter agent tones'}</summary>
             <div className="script-tag-editor">
-              <small className="muted">Separate names with commas or line breaks. Leave sound tags blank to omit them. Edits apply to this session, not to saved briefs.</small>
-              <label>Allowed style tags<textarea rows={3} maxLength={4200} value={styleTags} onChange={event => setStyleTags(event.target.value)} /></label>
-              <label>Optional sound tags<textarea rows={2} maxLength={4200} value={soundTags} onChange={event => setSoundTags(event.target.value)} /></label>
-              <button className="text-button" type="button" disabled={styleTags === defaultStyleTags && soundTags === defaultSoundTags}
-                onClick={() => { setStyleTags(defaultStyleTags); setSoundTags(defaultSoundTags); }}>Reset tag lists</button>
-              {tagLists.success ? <ul className="script-tag-rules">{expressionTagRules(tagLists.data).map(rule => <li key={rule}>{rule}</li>)}</ul>
-                : <p className="error-text" role="alert">{tagLists.error.issues[0].message}</p>}
+              <div className="script-callcenter-tones">
+                <div className="script-callcenter-tones-header">
+                  <label htmlFor={callcenterToneFieldId}>Callcenter agent tones</label>
+                  <div className="script-callcenter-tone-actions">
+                    {callcenterToneNotice && <small role={callcenterToneNotice.error ? 'alert' : 'status'}
+                      className={callcenterToneNotice.error ? 'error-text' : 'muted'}>{callcenterToneNotice.text}</small>}
+                    <button className="secondary" type="button" disabled={callcenterToneDraft === defaultCallcenterTones}
+                      aria-label="Reset Callcenter agent tones" onClick={() => {
+                        setCallcenterToneDraft(defaultCallcenterTones);
+                        setCallcenterToneNotice(undefined);
+                      }}>Reset</button>
+                    <button className="secondary" type="button"
+                      disabled={!callcenterTones.success || callcenterToneDraft === savedCallcenterToneDraft && !callcenterToneNotice?.error}
+                      aria-label="Save Callcenter agent tones" onClick={() => {
+                        try {
+                          saveCallcenterToneDraft(window.localStorage, callcenterToneDraft);
+                          setSavedCallcenterToneDraft(callcenterToneDraft);
+                          setCallcenterToneNotice({ text: 'Saved in this browser.' });
+                        } catch {
+                          setCallcenterToneNotice({ text: 'Could not save tones in this browser.', error: true });
+                        }
+                      }}>Save</button>
+                  </div>
+                </div>
+                <textarea id={callcenterToneFieldId} rows={2} maxLength={MAX_CALLCENTER_TONE_DRAFT_LENGTH} value={callcenterToneDraft}
+                  aria-invalid={!callcenterTones.success} aria-describedby={callcenterTones.success ? undefined : `${callcenterToneFieldId}-error`}
+                  onChange={event => { setCallcenterToneDraft(event.target.value); setCallcenterToneNotice(undefined); }} />
+                {!callcenterTones.success && <small id={`${callcenterToneFieldId}-error`} className="error-text">
+                  {callcenterTones.error.issues[0].message}
+                </small>}
+              </div>
+              {expressionTags && <>
+                <label>Suggested style tags<textarea rows={3} maxLength={4200} value={styleTags} onChange={event => setStyleTags(event.target.value)} /></label>
+                <label>Optional sound tags<textarea rows={2} maxLength={4200} value={soundTags} onChange={event => setSoundTags(event.target.value)} /></label>
+                <button className="text-button" type="button" disabled={styleTags === defaultStyleTags && soundTags === defaultSoundTags}
+                  onClick={() => { setStyleTags(defaultStyleTags); setSoundTags(defaultSoundTags); }}>Reset tag lists</button>
+                {generationTagLists ? (generationTagLists.styles.length
+                  ? <ul className="script-tag-rules">{expressionTagRules(generationTagLists, true, true).map(rule => <li key={rule}>{rule}</li>)}</ul>
+                  : <p className="error-text" role="alert">{CALLCENTER_TONE_STYLE_REQUIRED}</p>)
+                  : !tagLists.success && <p className="error-text" role="alert">{tagLists.error.issues[0].message}</p>}
+              </>}
             </div>
-          </details>}
+          </details>
           <div className="button-row">
             <button className="secondary" type="button" disabled={!readyToImprove || controlsDisabled} onClick={() => void improveBrief()}>Improve with AI</button>
             <small>Sends the brief, style and speaker count to Azure OpenAI in one request. Charges may apply.</small>
@@ -455,8 +571,16 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
               onClick={() => setSelection(catalog.map(option => option.value))}>Select all</button>
             <button className="secondary" type="button" disabled={catalogLoading || !catalog.length || !locales.length} onClick={() => setSelection([])}>Clear all</button>
             <button className="secondary" type="button" disabled={catalogLoading || !speechConfigured} onClick={() => void loadLocales(true)}>Refresh locales</button>
+            <button className="secondary" type="button" disabled={catalogLoading || !catalog.length || !locales.length} onClick={() => {
+              try {
+                saveDefaultScriptLocales(window.localStorage, locales);
+                defaultLocales.current = [...locales];
+                setLocaleDefaultMessage({ text: `Saved ${locales.length} ${locales.length === 1 ? 'locale' : 'locales'} as the default in this browser.` });
+              } catch { setLocaleDefaultMessage({ text: 'Could not save your default locales in this browser.', error: true }); }
+            }}>Save locales as default</button>
             {!!catalog.length && <span role="status">{locales.length} of {catalog.length} selected</span>}
           </div>
+          {localeDefaultMessage && <p className={localeDefaultMessage.error ? 'error-text' : 'muted'} role={localeDefaultMessage.error ? 'alert' : 'status'}>{localeDefaultMessage.text}</p>}
           {catalogLoading && <p role="status">Loading Azure TTS locales…</p>}
           {localeError && <p className="error-text" role="alert">{localeError}</p>}
           {!!catalog.length && <><div className="filter-bar filter-bar--single"><label>Search Azure TTS locales<input value={localeSearch} onChange={event => setLocaleSearch(event.target.value)} placeholder="e.g. English, French, en-GB" /></label></div>
@@ -488,10 +612,12 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
         {!runStatus && !statusError && <p role="status">Checking generation status…</p>}
         {runStatus?.textBusy && <p role="status">{textRequest?.cancelling ? 'Cancelling Azure text request…' :
           textRequest?.kind === 'improve-brief' ? 'Improving the brief with Azure…' : 'Another Azure text request is running.'}</p>}
-        {preview && <p role="status">{runStateLabel} · {scripts.length}/{preview.input.locales.length} generated
+        {preview && <p role="status">{runStateLabel} · {preview.results.filter(result => 'script' in result).length}/{preview.input.locales.length} generated
           {failedLocales > 0 && ` · ${failedLocales} failed`}
           {preview.activeLocales.length > 0 && ` · ${preview.activeLocales.map(locale => studioLocaleLabel(locale)).join(', ')}`}
         </p>}
+        {preview?.input.totalAudioHours !== undefined && Object.entries(preview.progress ?? {}).map(([locale, progress]) =>
+          <p key={locale} role="status">{studioLocaleLabel(locale)} · {(progress.estimatedAudioMs / SCRIPT_MS_PER_HOUR).toFixed(3)} / {preview.input.totalAudioHours} estimated audio hours · {progress.batches} batches · {progress.script.utterances.length} utterances</p>)}
         {statusError && <p className="error-text" role="alert">Could not check generation status: {statusError}</p>}
         {preview?.error && <p className="error-text" role="alert">{preview.error}</p>}
         {generationError && <p className="error-text" role="alert">{generationError}</p>}
@@ -501,11 +627,12 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
     <form className="card script-generation-card" onSubmit={save}>
       <h2>03 · Preview and save</h2>
       {!preview && <p className="muted">Generate a successful preview before saving. The destination folder only controls where the files are written.</p>}
-      {preview && <p role="status">{scripts.length} of {preview.input.locales.length} scripts generated.
+      {preview && <p role="status">{preview.results.filter(result => 'script' in result).length} of {preview.input.locales.length} scripts completed.
+        {Object.keys(preview.progress ?? {}).some(locale => !preview.results.some(result => 'script' in result && result.script.locale === locale)) && ' Partial batches are also available below.'}
         {failedLocales > 0 && ` ${failedLocales} failed.`}
         {scripts.length + failedLocales < preview.input.locales.length && ` ${preview.input.locales.length - scripts.length - failedLocales} ${previewIsGenerating ? 'pending' : 'unfinished'}.`}</p>}
-      {preview && <small>Expression tags: {preview.input.expressionTags ? 'On' : 'Off'}. Regenerate retries recoverable errors until it succeeds or you stop it. It uses the original brief and settings and replaces only that locale on success. Azure OpenAI charges may apply to each attempt.</small>}
-      {preview?.results.map(result => {
+      {preview && <small>Expression tags: {preview.input.expressionTags ? 'On' : 'Off'}. Callcenter agent tones: {preview.input.excludeCallcenterTones ? 'Excluded' : 'Included'}. Regenerate retries recoverable errors until it succeeds or you stop it. It uses the original brief and settings and replaces only that locale on success. Azure OpenAI charges may apply to each attempt.</small>}
+      {preview && previewResults.map(result => {
         const locale = resultLocale(result);
         const label = studioLocaleLabel(locale);
         const needsRetry = 'error' in result && result.retryAfterMs !== undefined;
@@ -513,25 +640,38 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
         const feedback = regeneration?.locale === locale ? regeneration : undefined;
         const actions = !isRetrying && <div className="script-locale-actions">
           <div className="button-row">
-            {feedback?.state !== 'running' && <button className="secondary" type="button" disabled={!canRegenerate}
+            {feedback?.state !== 'running' && <button className="secondary" type="button" disabled={!canRegenerate || preview.activeLocales.includes(locale)}
                 aria-label={`Regenerate ${label}`} onClick={() => runAction('regenerate', locale)}>Regenerate</button>}
           </div>
           {feedback && <p className={feedback.state === 'error' ? 'error-text' : 'muted'}
             role={feedback.state === 'error' ? 'alert' : 'status'}>{feedback.message}</p>}
         </div>;
         const key = `${preview.id}:${locale}`;
-        return 'script' in result
+        const script = 'script' in result ? result.script : preview?.progress?.[locale]?.script;
+        const complete = preview?.results.some(result => 'script' in result && result.script.locale === locale);
+        return script
           ? <details className="script-preview" key={key} open={locale === preview.firstLocale}>
-            <summary>{scriptFileName(locale, preview.input.style, exportFormat)} · {result.script.utterances.length} utterances</summary>
-            <pre>{scriptFileText(result.script, preview.input.speakers)}</pre>
+            <summary>{scriptFileName(locale, fileName, exportFormat)} · {script.utterances.length} utterances · {(scriptAudioMs(script) / SCRIPT_MS_PER_HOUR).toFixed(3)} estimated audio hours{complete ? '' : ' · Partial'}</summary>
+            {'error' in result && <p className="error-text" role="alert">{result.error}</p>}
+            <pre>{ids.success ? scriptFileText(script, preview.input.speakers, ids.data) : 'Fix the ID settings below to preview IDs.'}</pre>
             {actions}
           </details>
           : <div className="script-preview script-locale-issue" key={key}>
             <p><strong>{label}</strong> · <span role={isRetrying ? 'status' : undefined}>{isRetrying ? 'Retrying' : needsRetry ? 'Retry pending' : 'Not generated'}</span></p>
-            <p className={isRetrying ? 'muted' : 'error-text'}>{result.error}</p>
+            <p className={isRetrying ? 'muted' : 'error-text'}>{'error' in result ? result.error : ''}</p>
             {actions}
           </div>;
       })}
+      <label className="script-export-field">File name<input value={fileName} disabled={controlsDisabled} maxLength={MAX_SCRIPT_STYLE_LENGTH} required
+        onChange={event => { setFileName(event.target.value); setSaved(undefined); }} placeholder="e.g. Emotion_Style" />
+        <small>Each file uses the locale prefix, for example {scriptFileName('en-US', fileName, exportFormat)}. Unsupported filename characters become underscores.</small></label>
+      <label className="script-export-field">ID format<input value={idPattern} disabled={controlsDisabled} maxLength={100} required
+        onChange={event => { setIdPattern(event.target.value); setSaved(undefined); }} />
+        <small>Use {'{id}'} once for the sequential number and optionally {'{locale}'} for the language. For example: {'{locale}_{id}'} or {'emotion_{id}'}.</small></label>
+      <label className="script-export-field">First ID<input value={idStart} disabled={controlsDisabled} inputMode="numeric" maxLength={18} required
+        onChange={event => { setIdStart(event.target.value); setSaved(undefined); }} />
+        <small>Digits only; leading zeros set the minimum width. Numbering restarts in each language file.</small></label>
+      {!ids.success && <p className="error-text" role="alert">{ids.error.issues[0].message}</p>}
       <label>Destination folder<input value={directory} disabled={controlsDisabled} maxLength={2048}
         onChange={event => { setDirectory(event.target.value); setSaved(undefined); setSaveError(''); }}
         placeholder="C:\Users\You\Documents\Scripts" required /></label>
@@ -541,8 +681,8 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
       </select></label>
       <p className="muted">Paste an existing local folder path. {exportFormat === 'txt'
         ? 'TXT uses Studio-ready tab-separated IDs and spoken text.'
-        : 'Excel contains ID and Content columns.'} Existing files are not overwritten.</p>
-      <button className="primary" disabled={controlsDisabled || !scripts.length || !directory.trim()} type="submit">
+        : 'Excel contains ID and Content columns.'} Tagged scripts also save a separate localized Tag guide (TXT). Existing files are not overwritten.</p>
+      <button className="primary" disabled={controlsDisabled || !scripts.length || !directory.trim() || !fileName.trim() || !ids.success} type="submit">
         {scripts.length === 1 ? 'Save 1 script' : scripts.length ? `Save ${scripts.length} scripts` : 'Save scripts'}
       </button>
       {busy === 'save' && <p role="status">Saving scripts…</p>}
@@ -556,7 +696,28 @@ export function ScriptGeneration({ request, active, connected, speechConfigured,
     <div className="recording-script-workspace" hidden={workspace !== 'recording'}>
       <RecordingScript request={request} active={active && workspace === 'recording'} connected={connected} speechConfigured={speechConfigured}
         deployment={deployment} onConfigure={onConfigure}
-        azureBusy={previewIsGenerating || isRegenerating || busy === 'improve' || (!!textRequest && textRequest.kind !== 'recording-script')} />
+        azureBusy={previewIsGenerating || isRegenerating || busy === 'improve' || reviewBusy || (!!textRequest && textRequest.kind !== 'recording-script')} />
+    </div>
+    <div className="script-review-workspace" hidden={workspace !== 'review'}>
+      <ScriptReview request={request} canReview={!!connected && !!deployment}
+        azureBusy={!runStatus || !!statusError || previewIsGenerating || isRegenerating || !!textRequest || !!busy || commandPending}
+        statusError={statusError} onConfigure={() => onConfigure(connected ? 'azure-text' : 'azure-openai')}
+        onShowDetails={onShowDetails}
+        onBusyChange={setReviewBusy} />
+    </div>
+    <div hidden={workspace !== 'spontaneous'}>
+      <SpontaneousRecording request={request} catalog={catalog} initialLocales={locales} catalogLoading={catalogLoading}
+        localeError={localeError} ready={readyToGenerate} blocked={controlsDisabled}
+        progress={runStatus?.spontaneousProgress} cancelling={textRequest?.kind === 'spontaneous-recording' && textRequest.cancelling}
+        commandPending={commandPending} onControl={(action, onError) => {
+          if (textRequest?.kind === 'spontaneous-recording') {
+            void runCommand('/api/script-generation/spontaneous/control', { id: textRequest.id, action }, onError);
+          }
+        }}
+        refresh={() => {
+          if (speechConfigured) void loadLocales(true);
+          else onConfigure('azure-speech');
+        }} onShowDetails={onShowDetails} />
     </div>
   </section>;
 }

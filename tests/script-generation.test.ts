@@ -10,12 +10,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../server/app.js';
 import { bareAirportCodes, continuesAfterQuestion, serviceOpeningIssue } from '../server/scriptGeneration.js';
+import { generateScriptAudioTarget, ScriptGenerationRuns } from '../server/scriptGenerationRun.js';
 import { parseStudioScript } from '../server/studioScripts.js';
-import { expressionTagListsSchema, type ExpressionTagLists } from '../shared/scriptExpressionTags.js';
-import { MAX_SCRIPT_BRIEF_LENGTH, MAX_SCRIPT_STYLE_LENGTH, SCRIPT_PROGRESS_CONTENT_TYPE, scriptFileName, scriptFileText, scriptGenerationSchema, type GeneratedScript, type ScriptGenerationResult, type ScriptGenerationStatus } from '../shared/scriptGeneration.js';
+import { expressionTagListsSchema, expressionTagRules, type ExpressionTagLists } from '../shared/scriptExpressionTags.js';
+import { DEFAULT_SCRIPT_UTTERANCES, MAX_SCRIPT_BRIEF_LENGTH, MAX_SCRIPT_STYLE_LENGTH, MAX_SCRIPT_FILE_UTTERANCES, SCRIPT_MS_PER_HOUR, SCRIPT_PROGRESS_CONTENT_TYPE, scriptAudioMs, scriptIdSettingsSchema, scriptFileName, scriptFileText, scriptGenerationSchema, type ScriptAudioProgress, type GeneratedScript, type ScriptGenerationResult, type ScriptGenerationStatus } from '../shared/scriptGeneration.js';
 import { generateScriptPreview, generateScriptsWithRetry, mergeBatchResults, regenerateLocalePreview } from '../src/scriptGenerationProgress.js';
+import { readSpontaneousResults } from '../src/spontaneousRecordingProgress.js';
 import { deleteBriefTemplate, loadBriefTemplates, loadDefaultBrief, saveBriefTemplate, saveDefaultBrief, updateBriefTemplate } from '../src/scriptBriefTemplates.js';
-import { BUILT_IN_BRIEF_TEMPLATES, DEFAULT_SCRIPT_BRIEF, DEFAULT_SCRIPT_LOCALES, extractScriptStyle, ScriptGeneration } from '../src/ScriptGeneration.js';
+import { loadDefaultScriptLocales, saveDefaultScriptLocales } from '../src/scriptLocaleDefaults.js';
+import { loadCallcenterToneDraft, saveCallcenterToneDraft } from '../src/callcenterToneDefaults.js';
+import { estimatedPlanSeconds, spontaneousPlanSchema, spontaneousPlanText, targetSpontaneousSeconds, topicKey } from '../shared/spontaneousRecording.js';
+import { BUILT_IN_BRIEF_TEMPLATES, CUSTOMER_SERVICE_SCRIPT_BRIEF as DEFAULT_SCRIPT_BRIEF, EMOTION_STYLE_SCRIPT_BRIEF, DEFAULT_SCRIPT_LOCALES, extractScriptStyle, ScriptGeneration } from '../src/ScriptGeneration.js';
 
 const brief = {
   locales: ['fr-ca'], style: '  Friendly support call with dry humor  ', speakers: 2, utteranceCount: 2,
@@ -49,51 +54,196 @@ test('agent-only test generation requires one speaker even when the brief reques
   assert.throws(() => scriptGenerationSchema.parse({ ...input, prompt: 'Write a two-speaker dialogue.' }), /supports one speaker/);
 });
 
-test('default content brief keeps tag rules separate and requires hesitations in each call', () => {
+test('audio targets allow an omitted utterance count and preserve explicit counts', () => {
+  const input = {
+    ...brief, locales: ['en-US'], speakers: 1, oneSpeaker: true,
+    utteranceCount: undefined, prompt: EMOTION_STYLE_SCRIPT_BRIEF,
+  };
+  assert.throws(() => scriptGenerationSchema.parse(input), /Enter an utterance count or an audio-hours target/);
+  const withAudio = scriptGenerationSchema.parse({ ...input, totalAudioHours: 0.1 });
+  assert.equal(withAudio.totalAudioHours, 0.1);
+  assert.equal(withAudio.utteranceCount, DEFAULT_SCRIPT_UTTERANCES);
+  assert.equal(scriptGenerationSchema.parse({ ...input, totalAudioHours: 0.1, utteranceCount: 7 }).utteranceCount, 7);
+  assert.equal(scriptGenerationSchema.parse({ ...input, utteranceCount: 7 }).utteranceCount, 7);
+  assert.equal(scriptGenerationSchema.parse({ ...input, totalAudioHours: 0.1, prompt: 'Speakers: 1\nUtterances: 24' }).utteranceCount, 24);
+  for (const totalAudioHours of [0.01, 0.1, 24])
+    assert.equal(scriptGenerationSchema.safeParse({ ...input, totalAudioHours }).success, true);
+  for (const totalAudioHours of [0, 0.009, 24.01, Number.NaN])
+    assert.equal(scriptGenerationSchema.safeParse({ ...input, totalAudioHours }).success, false);
+  for (const utteranceCount of [0, -1, 0.1, 51])
+    assert.equal(scriptGenerationSchema.safeParse({ ...input, totalAudioHours: 0.1, utteranceCount }).success, false);
+});
+
+test('open expression-tag guidance reuses a familiar label for similar styles', () => {
+  const lists = { styles: ['determined', 'firm', 'happy'], sounds: [] };
+  const openRules = expressionTagRules(lists, true).join(' ');
+  assert.match(openRules, /choose either \[determined\] or \[firm\], not both for the same tone/);
+  assert.match(openRules, /meaningfully different expressions or intensity/);
+  assert.doesNotMatch(expressionTagRules(lists).join(' '), /substantially similar emotions/);
+});
+
+test('one-speaker vocal cues stay separate from the optional sound list', () => {
+  const lists = { styles: ['whispering', 'happy'], sounds: ['groaning', 'sighing'] };
+  const spokenRules = expressionTagRules(lists, true, true);
+  const delivery = spokenRules.find(rule => rule.startsWith('Suggested vocal delivery tags'));
+  assert.ok(delivery);
+  const suggestions = delivery.split('.')[0];
+  for (const tag of ['whispering', 'muttering', 'shrieking', 'stammering', 'drawling', 'shouting', 'purring'])
+    assert.ok(suggestions.includes(`[${tag}]`));
+  assert.doesNotMatch(suggestions, /\[barking\]/);
+  assert.match(delivery, /Use \[shouting\] for a loud outburst.*Do not use \[barking\] for spoken words/);
+  assert.doesNotMatch(delivery, /\[(groaning|sighing)\]/);
+  assert.ok(spokenRules.some(rule => rule.startsWith('Optional sound tags: [groaning], [sighing]')));
+  const noSounds = expressionTagRules({ ...lists, sounds: [] }, true, true).join(' ');
+  assert.match(noSounds, /\[groaning\]/);
+  assert.match(noSounds, /Do not include sound tags/);
+  assert.doesNotMatch(expressionTagRules(lists).join(' '), /Suggested vocal delivery tags/);
+});
+
+test('one-speaker workspace defaults to expressive content and exposes duration and export controls', () => {
   const html = renderToStaticMarkup(createElement(ScriptGeneration, {
-    active: false, onConfigure: () => {}, request: async () => { throw new Error('Unexpected request'); },
+    active: false, onConfigure: () => {}, onShowDetails: () => {}, request: async () => { throw new Error('Unexpected request'); },
   }));
   const prompt = html.match(/Content brief<textarea[^>]*>([\s\S]*?)<\/textarea>/)?.[1];
-  assert.match(html, />Agent only test script generation<\/button>/);
-  assert.match(html, />Recording format script<\/button>/);
+  assert.match(html, />One speaker script<\/button>/);
+  assert.match(html, />Callcenter turns script<\/button>/);
+  assert.doesNotMatch(html, />Request history<\/button>/);
+  assert.match(html, /Open Request history in the sidebar/);
   assert.doesNotMatch(html, /<label>Speakers<select/);
-  assert.match(html, /One speaker only: the Agent/);
+  assert.doesNotMatch(html, /Set an exact utterance count in the brief/);
   assert.ok(prompt);
   const textareaValue = prompt.replace(/&#x27;/g, "'").replace(/&amp;/g, '&');
-  assert.match(html, /<\/textarea><\/label><details[^>]*><summary>Expression tags applied: one style tag per sentence<\/summary>.*<\/details><div class="button-row"><button[^>]*>Improve with AI<\/button>.*New template name/);
-  assert.match(html, /Prefix every spoken sentence with exactly 1 emotion\/style tag in square brackets/);
-  assert.match(html, /Use \[calm\] at most 4 times per locale/);
+  assert.match(html, /<\/textarea><\/label><details[^>]*><summary>Expression tags applied: add tags where delivery changes<\/summary>.*<\/details><div class="button-row"><button[^>]*>Improve with AI<\/button>.*New template name/);
+  assert.match(html, /Start every utterance with a style tag in square brackets/);
+  assert.match(html, /A style can carry across several sentences or short fragments/);
+  assert.match(html, /You may add suitable expressive style tags beyond this list/);
   assert.match(html, /Optional sound tags: \[laughter\]/);
-  assert.match(html, /Allowed style tags<textarea[^>]*>amazed, amused/);
+  assert.match(html, /Suggested style tags<textarea[^>]*>amazed, amused/);
   assert.match(html, /Optional sound tags<textarea[^>]*>laughter, coughing/);
-  assert.match(textareaValue, /Use local fillers or pauses when the agent is checking something or thinking\. Don't interrupt a clear explanation/);
-  assert.match(prompt, /confirm the details match without reciting their full name, address, or phone number back/);
-  assert.match(prompt, /at least 2 hesitations per mini-call\*\* \(at least 8 total\)/);
-  assert.match(prompt, /place at least half \*\*in the middle of a sentence\*\*/);
-  assert.doesNotMatch(prompt, /expression tags|Use only these style names|\[calm\]/);
+  assert.equal(textareaValue, EMOTION_STYLE_SCRIPT_BRIEF);
+  assert.match(textareaValue, /Strong reactions should feel earned/);
+  assert.match(textareaValue, /not a closed vocabulary/);
+  assert.match(textareaValue, /either \[determined\] or \[firm\]/);
+  assert.match(textareaValue, /spoken dialogue from everyday life or a novel/);
+  assert.match(textareaValue, /Vary the topics across lines rather than within a line/);
   assert.match(html, /Expression tags<select><option value="on" selected="">On<\/option><option value="off">Off<\/option>/);
-  assert.match(prompt, /Use at most 1 brief greeting across the calls; focus on solving the problem/);
-  assert.match(textareaValue, /Start EVERY agent reply by acknowledging the customer's request, details, or response before answering, verifying, proposing a fix, or confirming it/);
-  assert.match(textareaValue, /A few natural words are enough.*Don't promise unverified outcomes/);
-  const delivery = prompt.match(/\*\*Colloquial Delivery:\*\*([^\r\n]*)/)?.[1];
-  assert.ok(delivery);
-  assert.match(delivery, /In every locale, use what a local agent would actually say on the phone/);
-  assert.match(delivery, /Mix in English words or acronyms where locals naturally do/);
-  assert.match(delivery, /Prefer local equivalents when they sound more natural\. No term is mandatory\./);
-  assert.doesNotMatch(delivery, /zh-HK|literal word/);
-  assert.match(prompt, /End any utterance at the question\./);
-  assert.match(prompt, /without asterisks; parentheses only for airport codes\./);
-  assert.match(html, /Script style<input[^>]*value="Customer_Services"/);
-  assert.match(html, /Utterances per locale<input[^>]*readOnly=""[^>]*value="16"[^>]*>.*?From content brief/);
+  assert.match(html, /Callcenter agent tones filter<select><option value="include" selected="">Include<\/option><option value="exclude">Exclude<\/option>/);
+  const expressionSettings = html.match(/<details class="script-preview"><summary>Expression tags applied:[\s\S]*?<\/details>/)?.[0];
+  assert.ok(expressionSettings);
+  assert.match(expressionSettings, /Callcenter agent tones<\/label>.*Reset<\/button><button[^>]*disabled=""[^>]*aria-label="Save Callcenter agent tones">Save<\/button><\/div><\/div><textarea[^>]*>apologetic, reassuring, empathetic, generous, attentive, confident, patient, grateful, cheerful<\/textarea>/);
+  assert.match(expressionSettings, /Suggested style tags/);
+  assert.doesNotMatch(expressionSettings, /Separate with commas or new lines|Separate names with commas or line breaks/);
+  assert.match(html, /Script style<input[^>]*value="Emotion_Style"/);
+  assert.match(html, /Utterances per locale<input[^>]*placeholder="Enter a count"[^>]*value=""/);
+  assert.match(html, /Recording audio hours per language \(optional\)<input[^>]*max="24"/);
+  const briefControls = html.match(/<div class="filter-bar script-brief-controls one-speaker-controls">([\s\S]*?)<\/div>/)?.[1];
+  assert.ok(briefControls);
+  assert.match(briefControls, /Utterances per locale<input[^>]*required=""[^>]*\/><\/label><label class="script-audio-target">Recording audio hours per language \(optional\)<input[^>]*placeholder="e.g. 0\.1"[^>]*\/><\/label><label class="script-expression-tags">Expression tags<select>/);
+  assert.doesNotMatch(html, /script-audio-target-row|Generate batches until each locale reaches this estimated speaking time/);
+  assert.match(html, /File name<input[^>]*value="Emotion_Style"/);
+  assert.match(html, /ID format<input[^>]*value="\{locale\}_\{id\}"/);
+  assert.match(html, /First ID<input[^>]*value="00001"/);
+  assert.equal((html.match(/class="script-export-field"/g) ?? []).length, 3);
   assert.doesNotMatch(html, /Leave blank to use the style from the brief/);
   assert.match(html, /<section class="card script-generation-card"><h2>01 · Script brief<\/h2>[\s\S]*?<\/section><section class="card script-generation-card"[^>]*><h2[^>]*>02 · Languages \/ Accents<\/h2>[\s\S]*?Generate preview[\s\S]*?<\/section><\/form><form[^>]*><h2>03 · Preview and save<\/h2>/);
-  assert.match(html, /<option value="customer_services" selected="">customer_services<\/option>/);
+  assert.match(html, /<option value="Emotion\/Style script" selected="">Emotion\/Style script<\/option>/);
+  assert.match(html, /<option value="customer_services">customer_services<\/option>/);
   assert.doesNotMatch(html, />Save as default<\/button>|>Update template<\/button>|>Delete template<\/button>/);
   assert.doesNotMatch(html, /<option value="customer_services_tag"/);
   assert.doesNotMatch(prompt, /Do NOT use any square brackets/);
   assert.doesNotMatch(prompt, /4 to 6 total/);
   assert.equal(scriptGenerationSchema.safeParse({ ...brief, speakers: 1, utteranceCount: 16, prompt: textareaValue }).success, true);
   assert.equal(scriptGenerationSchema.safeParse({ ...brief, speakers: 1, utteranceCount: 16, prompt: DEFAULT_SCRIPT_BRIEF }).success, true);
+});
+
+test('custom export IDs preserve padding and precision independently of filenames', () => {
+  const script: GeneratedScript = { locale: 'ja-JP', utterances: [
+    { speaker: 1, text: '[delighted] We did it!' }, { speaker: 1, text: '[whispering] Keep it quiet.' },
+  ] };
+  const ids = scriptIdSettingsSchema.parse({ idPattern: 'style_{locale}_{id}', idStart: '000099' });
+  assert.equal(scriptFileText(script, 1, ids), 'style_ja-JP_000099\t[delighted] We did it!\r\nstyle_ja-JP_000100\t[whispering] Keep it quiet.\r\n');
+  assert.match(scriptFileText(script, 1, { ...ids, idStart: '999999999999999999' }), /ja-JP_1000000000000000000\t/);
+  for (const idPattern of ['no-counter', '{id}_{id}', '../{id}', '{unknown}_{id}', '{id}\tbroken'])
+    assert.equal(scriptIdSettingsSchema.safeParse({ idPattern, idStart: '0001' }).success, false);
+  for (const idStart of ['-1', '1.5', '', '1234567890123456789'])
+    assert.equal(scriptIdSettingsSchema.safeParse({ idPattern: '{id}', idStart }).success, false);
+  assert.equal(scriptIdSettingsSchema.safeParse({ idPattern: '{id}', idStart: '0001' }).success, true);
+  assert.equal(scriptFileName('ja-JP', 'My emotion/style', 'xlsx'), 'ja-JP_My_emotion_style.xlsx');
+});
+
+test('duration estimates exclude tags and audio targets keep validated batches across retries', async () => {
+  const input = scriptGenerationSchema.parse({ ...brief, locales: ['en-US'], speakers: 1, oneSpeaker: true,
+    utteranceCount: 2, totalAudioHours: 0.01, expressionTags: true, allowAdditionalTags: true });
+  assert.equal(scriptGenerationSchema.safeParse({ ...input, speakers: 2 }).success, false);
+  assert.equal(scriptGenerationSchema.safeParse({ ...input, totalAudioHours: 24.01 }).success, false);
+  const signal = new AbortController().signal;
+  const batch = (index: number): GeneratedScript => ({ locale: 'en-US', utterances: Array.from({ length: 2 }, (_, line) => ({
+    speaker: 1, text: `[ecstatic] We finally made it through the storm and found the way home together ${index}-${line}!`,
+  })) });
+  const first = batch(1);
+  assert.equal(scriptAudioMs(first), scriptAudioMs({ ...first, utterances: first.utterances.map(row => ({ ...row, text: row.text.replace('[ecstatic] ', '') })) }));
+  let progress: ScriptAudioProgress | undefined;
+  const onProgress = (value: ScriptAudioProgress) => { progress = value; };
+  let calls = 0;
+  await assert.rejects(generateScriptAudioTarget(input, 'en-US', signal, async () => {
+    if (++calls === 2) throw new Error('Temporary provider failure');
+    return first;
+  }, undefined, { onProgress }), /Temporary provider failure/);
+  assert.equal(progress?.batches, 1);
+  const resumed = await generateScriptAudioTarget(input, 'en-US', signal, async previous => {
+    assert.ok(previous && previous.utterances.length <= input.utteranceCount);
+    return batch(++calls);
+  }, undefined, { progress, onProgress });
+  assert.ok(scriptAudioMs(resumed) >= input.totalAudioHours! * SCRIPT_MS_PER_HOUR);
+  assert.ok(progress);
+  assert.ok(progress.estimatedAudioMs - scriptAudioMs({ ...resumed, utterances: resumed.utterances.slice(-2) }) < 36_000);
+  assert.deepEqual(resumed.utterances.slice(0, 2), first.utterances);
+  assert.ok(resumed.utterances.length > input.utteranceCount);
+  const capped = { ...progress, estimatedAudioMs: 1, script: { ...resumed, utterances: Array.from({ length: MAX_SCRIPT_FILE_UTTERANCES }, () => first.utterances[0]) } };
+  await assert.rejects(generateScriptAudioTarget(input, 'en-US', signal, async () => assert.fail('Must not exceed cap'),
+    undefined, { progress: capped }), /safety limit/);
+  await assert.rejects(generateScriptAudioTarget(input, 'en-US', signal, async () => first,
+    undefined, { progress: { script: first, estimatedAudioMs: 1, batches: 1 } }), /repeated earlier utterances/);
+});
+
+test('audio-hours runs pause between batches and resume each language without discarding progress', async () => {
+  const input = scriptGenerationSchema.parse({ ...brief, locales: ['en-US', 'fr-CA'], speakers: 1, oneSpeaker: true,
+    utteranceCount: 2, totalAudioHours: 0.01 });
+  let release: (() => void) | undefined;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let started = 0;
+  let generated = 0;
+  const runs = new ScriptGenerationRuns(async request => ({
+    locales: request.locales.map(value => ({ value, label: value })),
+    generate: (locale, signal, _error, previous, audio) => generateScriptAudioTarget(request, locale.value, signal, async () => {
+      started++;
+      await held;
+      return { locale: locale.value, utterances: Array.from({ length: 2 }, (_, index) => ({
+        speaker: 1, text: `[excited] At last we have found the little path that takes us safely home ${++generated}-${index}!`,
+      })) };
+    }, previous, audio),
+  }), error => String(error), () => undefined);
+  runs.start(input);
+  const run = runs.current!;
+  const wait = async (check: () => boolean) => {
+    for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.ok(check(), `Timed out in state ${run.state}`);
+  };
+  await wait(() => started === 2);
+  runs.pause(run);
+  release!();
+  await wait(() => run.state === 'paused');
+  assert.equal(run.progress?.['en-US'].batches, 1);
+  assert.equal(run.progress?.['fr-CA'].batches, 1);
+  const first = run.progress!['en-US'].script.utterances.slice();
+  runs.resume(run);
+  await wait(() => run.state === 'completed');
+  assert.equal(run.results.length, 2);
+  for (const result of run.results) {
+    assert.ok('script' in result);
+    assert.ok(scriptAudioMs(result.script) >= 36_000);
+  }
+  assert.deepEqual(run.progress!['en-US'].script.utterances.slice(0, 2), first);
 });
 
 test('French openings have no special whitelist and repeated phrases are reported together', () => {
@@ -110,7 +260,7 @@ test('French openings have no special whitelist and repeated phrases are reporte
 });
 
 test('the customer service template requests distinct cases within the same four domains', () => {
-  for (const { prompt } of BUILT_IN_BRIEF_TEMPLATES) {
+  for (const { prompt } of BUILT_IN_BRIEF_TEMPLATES.filter(template => template.name === 'customer_services')) {
     assert.match(prompt, /Call 1 — Telecom[\s\S]*Call 2 — Banking & Finance[\s\S]*Call 3 — Delivery & Logistics[\s\S]*Call 4 — Flight & Hotel Travel/);
     assert.match(prompt, /For each locale and run, vary the incident, cause, and resolution within each domain/);
     assert.match(prompt, /Don't recycle a case by just swapping names, dates, or routes/);
@@ -196,6 +346,39 @@ test('saved templates can be updated and deleted without changing other template
   assert.throws(() => deleteBriefTemplate(storage, first.name), /no longer exists/);
   assert.deepEqual(deleteBriefTemplate(storage, second.name), []);
   assert.deepEqual(loadBriefTemplates(storage), []);
+});
+
+test('default locales persist in selection order without accepting empty or duplicate selections', () => {
+  const values = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => { values.set(key, value); },
+  };
+  assert.equal(loadDefaultScriptLocales(storage), undefined);
+  const locales = ['pt-BR', 'en-US', 'fr-CA'];
+  saveDefaultScriptLocales(storage, locales);
+  locales.reverse();
+  assert.deepEqual(loadDefaultScriptLocales(storage), ['pt-BR', 'en-US', 'fr-CA']);
+  assert.throws(() => saveDefaultScriptLocales(storage, []));
+  assert.throws(() => saveDefaultScriptLocales(storage, ['en-US', 'en-us']));
+  assert.deepEqual(loadDefaultScriptLocales(storage), ['pt-BR', 'en-US', 'fr-CA']);
+});
+
+test('a saved Callcenter tone list preserves formatting and rejects invalid replacements', () => {
+  const values = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => { values.set(key, value); },
+  };
+  assert.equal(loadCallcenterToneDraft(storage), undefined);
+  const draft = 'Warm Welcome,\ncurious';
+  saveCallcenterToneDraft(storage, draft);
+  assert.equal(loadCallcenterToneDraft(storage), draft);
+  assert.throws(() => saveCallcenterToneDraft(storage, 'Warm Welcome, warm_welcome'), /must be unique/);
+  assert.equal(loadCallcenterToneDraft(storage), draft);
+  saveCallcenterToneDraft(storage, 'patient');
+  assert.equal(loadCallcenterToneDraft(storage), 'patient');
+  assert.throws(() => loadCallcenterToneDraft({ getItem: () => '' }), /at least one/);
 });
 
 test('a default brief persists verbatim and can be replaced without modifying named templates', () => {
@@ -330,7 +513,8 @@ test('generates on the configured Azure connection, reports failed locales, and 
   t.after(() => rm(root, { force: true, recursive: true }));
   const output = path.join(root, 'scripts');
   await mkdir(output);
-  const calls: { model: string; instructions: string; locale: string; speakers: number; utteranceCount: number; style: string; contentBrief: string; previousScript?: GeneratedScript['utterances'] }[] = [];
+  const calls: { model: string; instructions: string; locale: string; speakers: number; utteranceCount: number; style: string; contentBrief: string; previousScript?: GeneratedScript['utterances'];
+    creativeMix?: { situation: string; openings: string; shifts: string } }[] = [];
   const customFormatBrief = 'Speakers: 2\nUtterances: 3\nWrite a short delivery dialogue.';
   const improvementCalls: { model: string; instructions: string; speakers: number; style: string; contentBrief: string }[] = [];
   const foundryEndpoint = 'https://script-test-responses.services.ai.azure.com/openai/v1/responses';
@@ -368,6 +552,9 @@ test('generates on the configured Azure connection, reports failed locales, and 
       SecondaryLocaleList: index === 0 ? ['es-MX', 'zh-CN-shandong', 'fr-CA'] : [],
     })));
   };
+  let topicSerial = 0;
+  let retriedRecentTopic = false;
+  let observeSpontaneousProgress: ((locale: string) => Promise<void>) | undefined;
   const scriptFetch: typeof fetch = async (input, init) => {
     if (String(input) === foundryEndpoint) {
       assert.equal(new Headers(init?.headers).get('api-key'), 'test-foundry-key');
@@ -381,6 +568,14 @@ test('generates on the configured Azure connection, reports failed locales, and 
       if (spec.contentBrief === 'Mock rejected request') return Response.json({
         error: { code: 'unsupported_value', param: 'text.format', message: 'Provider detail that should not be exposed.' },
       }, { status: 400, headers: { 'apim-request-id': '01234567-89ab-cdef-0123-456789abcdef' } });
+      if (spec.contentBrief === 'Mock Responses content filter'
+        || spec.contentBrief.startsWith('Write new fictional customer-service calls')) return Response.json({
+        status: 'incomplete', incomplete_details: { reason: 'content_filter' }, output: [],
+      });
+      if (spec.contentBrief === 'Mock Responses refusal') return Response.json({
+        status: 'completed', output: [{ type: 'message', role: 'assistant',
+          content: [{ type: 'refusal', refusal: 'Private refusal text' }] }],
+      });
       assert.equal(spec.contentBrief, brief.prompt);
       foundryCalls.push(spec.locale ? 'generate' : 'improve');
       const value = spec.locale
@@ -396,6 +591,52 @@ test('generates on the configured Azure connection, reports failed locales, and 
     const body = JSON.parse(String(init?.body));
     assert.equal(body.response_format.type, 'json_object');
     const spec = JSON.parse(body.messages[1].content);
+    if ('remainingTalentSeconds' in spec) {
+      await observeSpontaneousProgress?.(spec.locale);
+      assert.match(body.messages[0].content, /Do not write answers, a dialogue, a talent script/);
+      assert.match(body.messages[0].content, /addressed directly to the talent, not a category label or title/);
+      assert.match(body.messages[0].content, /at least three out of every four topics in each batch \(round up\) about ordinary moments or choices/);
+      assert.match(body.messages[0].content, /For a batch of one, use an everyday topic/);
+      assert.match(body.messages[0].content, /holidays and days off, food and cooking, restaurants and takeaway, friends and catching up, grocery shopping and markets, and casual social plans/);
+      assert.match(body.messages[0].content, /including different themes early in the batch/);
+      assert.match(body.messages[0].content, /do not assume everyone celebrates the same holidays or travels/);
+      assert.match(body.messages[0].content, /Use locally familiar foods, shopping habits and social customs/);
+      assert.match(body.messages[0].content, /without assuming they have a car, a particular job or family situation/);
+      assert.match(body.messages[0].content, /Include hobbies and entertainment where broadly relatable/);
+      assert.match(body.messages[0].content, /low-stakes trade-offs\. Leave room for different answers/);
+      assert.match(body.messages[0].content, /Use director questions only to expand the main topic if needed/);
+      assert.match(body.messages[0].content, /at most two minutes of total talent speech/);
+      const french = spec.locale === 'fr-CA';
+      if (spec.correction && spec.recentLocaleTopics.length) retriedRecentTopic = true;
+      const questions = french ? ['Tu y vas à quel moment ?', 'Qu’est-ce que tu aimes là-bas ?', 'Qu’est-ce qui a changé ?']
+        : ['When do you usually go?', 'What do you like about it?', 'What has changed over time?'];
+      const topics = Array.from({ length: spec.count }, (_, i) => {
+        const serial = ++topicSerial;
+        const mainTopic = i === 0 && !spec.correction && !spec.earlierTopics.length && spec.recentLocaleTopics[0]
+          ? spec.recentLocaleTopics[0].toUpperCase() : french
+            ? `Pour la promenade numéro ${serial}, quel coin du quartier choisirais-tu et pourquoi ?`
+            : `For neighborhood walk ${serial}, where would you go and why?`;
+        return { mainTopic, questions, estimatedSeconds: french ? 115 : 60 };
+      });
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ topics }) } }] });
+    }
+    if ('tags' in spec) {
+      assert.deepEqual(Object.keys(spec).sort(), ['locale', 'tags']);
+      assert.match(body.messages[0].content, /localized name: short practical delivery direction/);
+      const cues: Record<string, string> = spec.locale === 'fr-CA'
+        ? {
+          triumphant: 'Triomphant : appuyez le mot qui annonce la réussite.',
+          relieved: 'Soulagé : relâchez la tension en expirant doucement.',
+          curious: 'Curieux : laissez monter la voix sur le détail qui vous intrigue.',
+          amused: 'Amusé : laissez entendre un sourire sans rire.',
+          stammering: 'Hésitant : reprenez brièvement le premier mot.',
+          surprised: 'Surpris : montez vite dans les aigus, puis revenez au ton naturel.',
+        }
+        : { triumphant: 'Triumphant: Land firmly on the achievement.' };
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+        entries: spec.tags.map(({ tag }: { tag: string }) => ({ tag, cue: cues[tag] })),
+      }) } }] });
+    }
     if ('sentences' in spec) {
       assert.deepEqual(spec.sentences, ['Bonjour !', 'Merci.']);
       assert.ok(spec.allowedStyles.includes('appreciative'));
@@ -411,6 +652,55 @@ test('generates on the configured Azure connection, reports failed locales, and 
       return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ suggestion }) } }] });
     }
     calls.push({ model: body.model, instructions: body.messages[0].content, ...spec });
+    if (spec.contentBrief === EMOTION_STYLE_SCRIPT_BRIEF || spec.contentBrief === 'Always repeat the same batch styles.') {
+      const batch = calls.filter(call => call.contentBrief === spec.contentBrief && call.locale === spec.locale).length;
+      const varied = spec.contentBrief === EMOTION_STYLE_SCRIPT_BRIEF && batch > 1;
+      const openings = varied ? ['triumphant', 'curious', 'amused', 'stammering', 'surprised'] : ['triumphant'];
+      if (varied && spec.utteranceCount > 10) openings.push('skeptical', 'whispering', 'determined');
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+        utterances: Array.from({ length: spec.utteranceCount }, (_, index) => ({
+          speaker: 1, text: `[${openings[index % openings.length]}] At last, the gates are open ${batch}-${index}!` +
+            (index < Math.ceil(spec.utteranceCount / 2) ? " [relieved] We're finally going home." : " We're finally going home."),
+        })),
+      }) } }] });
+    }
+    if (spec.contentBrief === 'Get someone’s attention quietly, then react with surprise.') {
+      const text = spec.locale.includes('ja-JP')
+        ? '[whispering] ねえ、ちょっと。こっち見て。 [stammering] え…うそ、これ本物？！'
+        : '[whispering] Hé, viens voir deux secondes. [stammering] Voyons donc… c’est vrai, ça?!';
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+        utterances: [{ speaker: 1, text }],
+      }) } }] });
+    }
+    if (spec.contentBrief === 'Try alternate agent tones.' || spec.contentBrief === 'Always return a Callcenter tone.') {
+      const instructions = body.messages[0].content;
+      const text = instructions.includes('Expression tags are OFF')
+        ? 'Wait, that was your bike?'
+        : spec.contentBrief === 'Try alternate agent tones.' && instructions.includes('Replace excluded Callcenter tone tags')
+          ? '[curious] Wait, that was your bike? [amused] I thought it was mine for a second.'
+          : '[cheerful] Hey, that was your bike! [confident] I knew I recognized it.';
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+        utterances: [{ speaker: 1, text }],
+      }) } }] });
+    }
+    if (spec.contentBrief === 'Use a custom tone list.') {
+      const corrected = body.messages[0].content.includes('Replace excluded Callcenter tone tags: [warm_welcome]');
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+        utterances: [{ speaker: 1, text: corrected
+          ? '[cheerful] Hey, that was your bike! [curious] Did you fix the bell?'
+          : '[warm-welcome] Hey, that was your bike! [curious] Did you fix the bell?' }],
+      }) } }] });
+    }
+    if (['Spoken lines without expression tags.', 'Tell one funny story.', 'Only repeat the same style.'].includes(spec.contentBrief)) {
+      const story = spec.contentBrief === 'Tell one funny story.';
+      const correction = body.messages[0].content.includes('Only 0 of 1 utterances contained distinct style changes');
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+        utterances: [{ speaker: 1, text: story && correction
+          ? "[laughing] Okay, listen to this. [chuckling] We're just standing there, right? Then this man walks by - full suit, very serious - [laughing_harder] walking a pig on a leash. In a hat. The pig. Not the man. [bursts_out_laughing] I couldn't look at him!"
+          : spec.contentBrief === 'Spoken lines without expression tags.' ? "Hey, we're finally home!"
+            : '[laughing] Listen to this. [laughter] [laughing] He brought the pig!' }],
+      }) } }] });
+    }
     if (spec.contentBrief === 'Check live progress.' && spec.locale.includes('en-US')) await slowLocale;
     if (spec.contentBrief === 'Check reconnectable run.' && spec.locale.includes('en-US')) await slowRunLocale;
     if (spec.contentBrief === 'Check stopping active requests.' && spec.locale.includes('en-US') && holdCancelableLocale) await waitForAbort(init!.signal!);
@@ -524,7 +814,7 @@ test('generates on the configured Azure connection, reports failed locales, and 
   assert.equal(calls.length, 3);
   assert.ok(calls.every(call => call.model === 'text-default' && call.style === brief.style.trim()
     && call.speakers === 2 && call.contentBrief === brief.prompt));
-  assert.match(calls[0].locale, /fr-CA/);
+  assert.ok(calls.some(call => /fr-CA/.test(call.locale)));
 
   const customResponse = await post('generate', { ...brief, speakers: 1, utteranceCount: 16, prompt: customFormatBrief });
   assert.equal(customResponse.status, 200);
@@ -557,6 +847,7 @@ test('generates on the configured Azure connection, reports failed locales, and 
     assert.equal(taggedPodcast.script.utterances[0].text, customOutput);
     const podcastCall = calls.find(call => call.contentBrief === podcastBrief);
     assert.match(podcastCall?.instructions ?? '', /Expression tags are ON.*exactly 1 emotion\/style tag.*whispering/);
+    assert.doesNotMatch(podcastCall?.instructions ?? '', /substantially similar emotions/);
     assert.match(podcastCall?.instructions ?? '', /specific airport name as spoken locally.*Tokyo Narita \(NRT\).*not just its city/);
     assert.match(podcastCall?.instructions ?? '', /\[laughter\], \[coughing\], \[throat_clearing\], \[breathing\], \[sighing\], \[yawning\]/);
     customOutput = '[excited] [reassuring] Welcome to the show.';
@@ -613,6 +904,7 @@ test('generates on the configured Azure connection, reports failed locales, and 
     const localizedCalls = calls.filter(call => call.contentBrief === DEFAULT_SCRIPT_BRIEF && /fr-CA|ja-JP/.test(call.locale));
     assert.equal(localizedCalls.length, 2);
     assert.equal(localizedCalls[0].instructions, localizedCalls[1].instructions);
+    assert.ok(localizedCalls.every(call => !call.creativeMix));
     assert.match(localizedCalls[0].instructions, /For customer-service dialogue in any locale, start every agent reply.*before answering, checking details, proposing a fix, or confirming a result/);
     assert.match(localizedCalls[0].instructions, /all 16 agent utterances, not just the first two.*\(3\) acknowledge their clarification or preference.*\(4\) respond warmly/);
     assert.match(localizedCalls[0].instructions, /Verification is not a read-back.*Do not echo the caller’s full name, address, or phone number.*Still confirm dates, times, routes, and destinations/);
@@ -868,6 +1160,362 @@ test('generates on the configured Azure connection, reports failed locales, and 
     directory: output, style: brief.style, speakers: 1, scripts: [{ locale: 'en-GB', utterances: [{ speaker: 1, text: 'Two\tfields' }] }],
   })).status, 400);
 
+  const expressiveInput = { ...brief, locales: ['en-US', 'fr-CA'], speakers: 1, oneSpeaker: true,
+    utteranceCount: 10, totalAudioHours: 0.12, prompt: EMOTION_STYLE_SCRIPT_BRIEF,
+    expressionTags: true, allowAdditionalTags: true, expressionTagLists: { styles: ['happy'], sounds: [] } };
+  assert.equal((await post('run', expressiveInput)).status, 202);
+  const expressive = await waitForRun(run => run.input.oneSpeaker === true && run.state === 'completed', 10_000);
+  assert.equal(expressive.results.length, 2);
+  for (const result of expressive.results) {
+    assert.ok('script' in result);
+    assert.ok(result.script.utterances.length > 50);
+    assert.ok(scriptAudioMs(result.script) >= 0.12 * SCRIPT_MS_PER_HOUR);
+    assert.ok(scriptAudioMs({ ...result.script, utterances: result.script.utterances.slice(0, -10) }) < 0.12 * SCRIPT_MS_PER_HOUR);
+    assert.ok(result.script.utterances.every(({ speaker }) => speaker === 1));
+    for (let offset = 0; offset < result.script.utterances.length; offset += 10) {
+      const counts = new Map<string, number>();
+      for (const { text } of result.script.utterances.slice(offset, offset + 10)) {
+        for (const tag of new Set(text.match(/\[[^\]]+\]/g))) counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+      assert.ok(counts.size >= 5);
+      assert.ok([...counts.values()].every(count => count <= 5));
+    }
+    assert.equal(result.script.utterances.filter(({ text }) => text.includes('[relieved]')).length,
+      result.script.utterances.length / 2);
+  }
+  const expressiveCall = calls.find(call => call.contentBrief === EMOTION_STYLE_SCRIPT_BRIEF);
+  assert.match(expressiveCall?.instructions ?? '', /not restricted to an Agent or customer-service calls/);
+  assert.match(expressiveCall?.instructions ?? '', /naturally and intensely embody each expression/);
+  assert.match(expressiveCall?.instructions ?? '', /You may add suitable expressive style tags beyond this list/);
+  assert.match(expressiveCall?.instructions ?? '', /choose either \[determined\] or \[firm\], not both for the same tone/);
+  assert.match(expressiveCall?.instructions ?? '', /spoken dialogue from everyday life or a novel/);
+  assert.match(expressiveCall?.instructions ?? '', /Follow any specific topic, setting, or sequence in contentBrief.*default to relatable conversations/);
+  assert.match(expressiveCall?.instructions ?? '', /one recognizable situation and one reason to speak.*make it follow naturally from what was just said/);
+  assert.match(expressiveCall?.instructions ?? '', /At least 5 of the 10 utterances/);
+  assert.match(expressiveCall?.instructions ?? '', /at least 5 distinct spoken style tags/);
+  assert.match(expressiveCall?.instructions ?? '', /No single style tag may appear in more than 5 utterances/);
+  const correctionCall = calls.find(call => call.contentBrief === EMOTION_STYLE_SCRIPT_BRIEF &&
+    call.instructions.includes('Only 2 distinct spoken style tags appeared.'));
+  assert.match(correctionCall?.instructions ?? '', /Overused style tags: \[triumphant\] in 10 utterances/);
+  const continuedExpressiveCall = calls.find(call => call.contentBrief === EMOTION_STYLE_SCRIPT_BRIEF && call.previousScript);
+  assert.ok(continuedExpressiveCall);
+  assert.match(continuedExpressiveCall.instructions, /reuse familiar style tag names from previousScript/);
+  assert.match(continuedExpressiveCall.instructions, /most repeated styles in the preceding batch: \[relieved\]/);
+  const firstInLocale = calls.find(call => call.contentBrief === EMOTION_STYLE_SCRIPT_BRIEF && call.locale === continuedExpressiveCall.locale);
+  assert.ok(firstInLocale?.creativeMix && continuedExpressiveCall.creativeMix);
+  for (const axis of ['situation', 'openings', 'shifts'] as const) {
+    assert.notEqual(firstInLocale.creativeMix[axis], continuedExpressiveCall.creativeMix[axis]);
+  }
+  const exportSettings = { directory: output, style: 'Emotion_Style', speakers: 1, fileName: 'Expressive sample',
+    runId: expressive.id, locales: ['en-US', 'fr-CA'], ids: { idPattern: 'emotion_{locale}_{id}', idStart: '000099' } };
+  const expressiveSave = await post('save', exportSettings);
+  assert.equal(expressiveSave.status, 200);
+  const expressiveFiles = await expressiveSave.json();
+  assert.equal(expressiveFiles.length, 4);
+  assert.ok(expressiveFiles.every((result: { path?: string }) => result.path));
+  const frenchGuide = await readFile(path.join(output, 'fr-CA_Expressive_sample_txt_TagGuide.txt'), 'utf8');
+  assert.match(frenchGuide, /\[relieved\] — Soulagé : relâchez la tension en expirant doucement\./);
+  assert.match(frenchGuide, /\[triumphant\] — Triomphant : appuyez le mot qui annonce la réussite\./);
+  assert.deepEqual([...frenchGuide.matchAll(/^\[([^\]]+)\]/gm)].map(match => match[1]),
+    ['amused', 'curious', 'relieved', 'stammering', 'surprised', 'triumphant']);
+  for (const locale of expressiveInput.locales) {
+    const script = expressive.results.find(result => 'script' in result && result.script.locale === locale);
+    assert.ok(script && 'script' in script);
+    const saved = await readFile(path.join(output, `${locale}_Expressive_sample.txt`), 'utf8');
+    assert.equal(saved, scriptFileText(script.script, 1, exportSettings.ids));
+    assert.match(saved, new RegExp(`^emotion_${locale}_000099\\t\\[triumphant\\]`));
+    assert.match(saved, new RegExp(`emotion_${locale}_000100\\t\\[curious\\]`));
+  }
+  const expressiveExcel = await post('save', { ...exportSettings, locales: ['en-US'], format: 'xlsx' });
+  assert.equal(expressiveExcel.status, 200);
+  assert.match(await readFile(path.join(output, 'en-US_Expressive_sample_xlsx_TagGuide.txt'), 'utf8'), /\[relieved\] — Relieved:/);
+  const expressiveBook = new ExcelJS.Workbook();
+  await expressiveBook.xlsx.readFile(path.join(output, 'en-US_Expressive_sample.xlsx'));
+  const expressiveSheet = expressiveBook.getWorksheet('Script')!;
+  assert.equal(expressiveSheet.getCell('A2').value, 'emotion_en-US_000099');
+  assert.equal(expressiveSheet.getCell('A3').value, 'emotion_en-US_000100');
+  const englishExpressive = expressive.results[0];
+  assert.ok('script' in englishExpressive);
+  assert.equal(expressiveSheet.rowCount, englishExpressive.script.utterances.length + 1);
+  assert.equal((await post('save', exportSettings)).status, 200);
+  const duplicateExpressive = await (await post('save', exportSettings)).json();
+  assert.ok(duplicateExpressive.every((result: { error?: string }) => /already exists/.test(result.error ?? '')));
+  assert.equal((await post('save', { ...exportSettings, runId: '00000000-0000-4000-8000-000000000000' })).status, 409);
+
+  const automaticInput = { ...expressiveInput, locales: ['en-US'], utteranceCount: undefined, totalAudioHours: 0.1 };
+  const missingSize = await post('run', { ...automaticInput, totalAudioHours: undefined });
+  assert.equal(missingSize.status, 400);
+  assert.match((await missingSize.json()).error, /Enter an utterance count or an audio-hours target/);
+  const automaticStart = await post('run', automaticInput);
+  assert.equal(automaticStart.status, 202);
+  const automatic = await waitForRun(run => run.id !== expressive.id && run.state === 'completed', 10_000);
+  assert.equal(automatic.input.totalAudioHours, 0.1);
+  assert.equal(automatic.input.utteranceCount, DEFAULT_SCRIPT_UTTERANCES);
+  const [automaticResult] = automatic.results;
+  assert.ok('script' in automaticResult);
+  const automaticScript = automaticResult.script;
+  assert.ok(scriptAudioMs(automaticScript) >= 0.1 * SCRIPT_MS_PER_HOUR);
+  assert.ok(scriptAudioMs({ ...automaticScript, utterances: automaticScript.utterances.slice(0, -DEFAULT_SCRIPT_UTTERANCES) }) < 0.1 * SCRIPT_MS_PER_HOUR);
+  assert.equal(automaticScript.utterances.length % DEFAULT_SCRIPT_UTTERANCES, 0);
+
+  const spokenOnlyPrompt = 'Spoken lines without expression tags.';
+  const spokenOnly = await post('generate', { ...brief, locales: ['en-US'], speakers: 1, oneSpeaker: true,
+    utteranceCount: 1, prompt: spokenOnlyPrompt, expressionTags: false });
+  assert.equal(spokenOnly.status, 200);
+  const [spokenOnlyResult]: ScriptGenerationResult = await spokenOnly.json();
+  assert.ok('script' in spokenOnlyResult);
+  assert.equal(spokenOnlyResult.script.utterances[0].text, "Hey, we're finally home!");
+  const spokenOnlyCall = calls.find(call => call.contentBrief === spokenOnlyPrompt);
+  assert.match(spokenOnlyCall?.instructions ?? '', /Expression tags are OFF/);
+  assert.match(spokenOnlyCall?.instructions ?? '', /spoken dialogue from everyday life or a novel/);
+  assert.match(spokenOnlyCall?.instructions ?? '', /do not jump between unrelated topics within an utterance/);
+  assert.match(spokenOnlyCall?.instructions ?? '', /actual spoken interjection outside brackets/);
+  assert.match(spokenOnlyCall?.instructions ?? '', /Use expressive punctuation to cue a natural reading/);
+  assert.doesNotMatch(spokenOnlyCall?.instructions ?? '', /Suggested vocal delivery tags/);
+  assert.doesNotMatch(spokenOnlyCall?.instructions ?? '', /substantially similar emotions/);
+  assert.ok(spokenOnlyCall?.creativeMix);
+  const secondSpokenOnly = await post('generate', { ...brief, locales: ['en-US'], speakers: 1, oneSpeaker: true,
+    utteranceCount: 1, prompt: spokenOnlyPrompt, expressionTags: false });
+  assert.equal(secondSpokenOnly.status, 200);
+  assert.ok('script' in (await secondSpokenOnly.json())[0]);
+  const secondSpokenOnlyCall = calls.filter(call => call.contentBrief === spokenOnlyPrompt).at(-1);
+  assert.ok(secondSpokenOnlyCall?.creativeMix);
+  for (const axis of ['situation', 'openings', 'shifts'] as const) {
+    assert.notEqual(spokenOnlyCall.creativeMix[axis], secondSpokenOnlyCall.creativeMix[axis]);
+  }
+  assert.match(secondSpokenOnlyCall.instructions, /Ignore any cue that conflicts with the brief/);
+
+  assert.equal(targetSpontaneousSeconds(0.1), 360);
+  assert.equal(targetSpontaneousSeconds(0.15), 540);
+  assert.equal((await post('spontaneous', { hours: 0, locales: ['en-US'] })).status, 400);
+  const filesBeforePreview = (await readdir(output)).sort();
+  const snapshots: ScriptGenerationStatus[] = [];
+  let releaseSecondLocale = () => {};
+  const secondLocaleGate = new Promise<void>(resolve => { releaseSecondLocale = resolve; });
+  let markSecondLocaleStarted = () => {};
+  const secondLocaleStarted = new Promise<void>(resolve => { markSecondLocaleStarted = resolve; });
+  const streamedLocales: string[][] = [];
+  let frenchAttempts = 0;
+  let pauseResponse: Response | undefined;
+  observeSpontaneousProgress = async locale => {
+    const snapshot = await getStatus();
+    snapshots.push(snapshot);
+    if (locale === 'fr-CA' && ++frenchAttempts === 1) {
+      markSecondLocaleStarted();
+      await secondLocaleGate;
+      pauseResponse = await post('spontaneous/control', { id: snapshot.textRequest?.id, action: 'pause' });
+      throw new Error('Simulated French generation failure');
+    }
+    if (locale === 'en-US') await secondLocaleStarted;
+  };
+  const guideLocales = ['en-US', 'fr-CA'];
+  const guideResults = await (async () => {
+    const controller = new AbortController();
+    let readResults: ReturnType<typeof readSpontaneousResults> | undefined;
+    try {
+      const guides = await fetch(`${url}spontaneous?retry=1`, {
+        method: 'POST', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+        headers: { 'Content-Type': 'application/json', Accept: SCRIPT_PROGRESS_CONTENT_TYPE },
+        body: JSON.stringify({ hours: 0.1, locales: guideLocales }),
+      });
+      assert.equal(guides.status, 200);
+      assert.ok(guides.headers.get('Content-Type')?.startsWith(SCRIPT_PROGRESS_CONTENT_TYPE));
+      readResults = readSpontaneousResults(guides, guideLocales, results => {
+        streamedLocales.push(results.map(result => 'plan' in result ? result.plan.locale : result.locale));
+        releaseSecondLocale();
+      });
+      const deadline = Date.now() + 3000;
+      let paused = await getStatus();
+      while ((paused.spontaneousProgress?.control?.state !== 'paused'
+        || !paused.spontaneousProgress.control.retries['fr-CA']) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        paused = await getStatus();
+      }
+      assert.equal(pauseResponse?.status, 200);
+      assert.equal((await pauseResponse?.json()).spontaneousProgress.control.state, 'pausing');
+      assert.equal(paused.spontaneousProgress?.control?.state, 'paused');
+      const retry = paused.spontaneousProgress?.control?.retries['fr-CA'];
+      assert.equal(retry?.attempt, 2);
+      assert.ok(retry);
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, retry.after - Date.now()) + 50));
+      assert.equal(frenchAttempts, 1, 'a paused run must not retry even after the backoff');
+      assert.deepEqual(streamedLocales, [['en-US']]);
+      assert.equal((await post('spontaneous/control', { id: paused.textRequest?.id, action: 'resume' })).status, 200);
+      return await readResults;
+    } finally {
+      controller.abort();
+      markSecondLocaleStarted();
+      releaseSecondLocale();
+      observeSpontaneousProgress = undefined;
+      await readResults?.catch(() => undefined);
+    }
+  })();
+  assert.deepEqual(streamedLocales, [['en-US'], guideLocales]);
+  assert.equal(snapshots[0]?.textRequest?.kind, 'spontaneous-recording');
+  assert.equal(frenchAttempts, 2);
+  assert.equal(snapshots[0]?.spontaneousProgress?.targetSeconds, 360);
+  assert.equal(snapshots[0]?.spontaneousProgress?.control?.limit, 2);
+  assert.ok(snapshots.some(snapshot => snapshot.spontaneousProgress?.locales.every(locale => locale.state === 'generating')));
+  assert.ok(snapshots.some(snapshot => snapshot.spontaneousProgress?.locales[0].topicCount === 4));
+  assert.deepEqual(snapshots.at(-1)?.spontaneousProgress?.locales, [
+    { locale: 'en-US', state: 'completed', topicCount: 6, estimatedSeconds: 360 },
+    { locale: 'fr-CA', state: 'generating', topicCount: 0, estimatedSeconds: 0 },
+  ]);
+  assert.equal((await getStatus()).spontaneousProgress, undefined);
+  const completedGuides = guideResults.filter(result => 'plan' in result);
+  assert.deepEqual(completedGuides.map(({ plan }) => plan.locale), guideLocales);
+  assert.deepEqual((await readdir(output)).sort(), filesBeforePreview);
+  const guideSave = await post('spontaneous/save', { directory: output, format: 'xlsx', fileName: 'Topic guide',
+    historyIds: completedGuides.map(({ historyId }) => historyId) });
+  assert.equal(guideSave.status, 200);
+  const savedGuides = await guideSave.json();
+  assert.equal(savedGuides.length, 2);
+  for (const [index, { plan, historyId }] of completedGuides.entries()) {
+    const saved = spontaneousPlanSchema.parse(plan);
+    assert.equal(saved.hours, 0.1);
+    assert.equal(saved.minutesPerTopic, 2);
+    assert.equal(saved.topics.length, index === 0 ? 6 : 4);
+    assert.equal(estimatedPlanSeconds(saved), index === 0 ? 360 : 460);
+    assert.ok(!spontaneousPlanSchema.safeParse({ ...saved, topics: saved.topics.slice(0, -1) }).success);
+    assert.ok(!spontaneousPlanSchema.safeParse({ ...saved, topics: saved.topics.map((topic, position) =>
+      position === 0 ? { ...topic, estimatedSeconds: 121 } : topic) }).success);
+    const { minutesPerTopic: _budget, ...legacy } = saved;
+    const oldTopic = { mainTopic: legacy.topics[0].mainTopic, questions: legacy.topics[0].questions };
+    assert.ok(spontaneousPlanSchema.safeParse({ ...legacy, topics: [oldTopic] }).success);
+    const file = savedGuides[index];
+    assert.equal(file.path, path.join(output, `${saved.locale}_Topic_guide.xlsx`));
+    const download = await fetch(`${url}history/${historyId}/exports/0`);
+    assert.equal(download.status, 200);
+    const text = await download.text();
+    assert.match(text, /^Main topic\tOptional questions\r?\n/);
+    assert.equal(text, spontaneousPlanText(saved));
+    const exports = await (await fetch(`${url}history/${historyId}/exports`)).json();
+    assert.deepEqual(exports, [
+      { label: 'Topic guide (TXT)', name: `${saved.locale}_Spontaneous_Recording.txt` },
+      { label: 'Topic guide (XLSX)', name: `${saved.locale}_Spontaneous_Recording.xlsx` },
+    ]);
+    const excel = await fetch(`${url}history/${historyId}/exports/1`);
+    assert.equal(excel.status, 200);
+    assert.match(excel.headers.get('Content-Disposition') ?? '', /_Spontaneous_Recording\.xlsx/);
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(await excel.arrayBuffer());
+    const autoSaved = new ExcelJS.Workbook();
+    await autoSaved.xlsx.readFile(file.path);
+    assert.deepEqual(autoSaved.worksheets[0].getSheetValues(), workbook.worksheets[0].getSheetValues());
+    const sheet = workbook.getWorksheet('Topic guide');
+    assert.ok(sheet);
+    assert.equal(sheet.rowCount, saved.topics.length + 1);
+    assert.equal(sheet.columnCount, 2);
+    assert.equal(sheet.getCell('A1').value, 'Main topic');
+    assert.equal(sheet.getCell('B1').value, 'Optional questions');
+    assert.equal(sheet.getCell('A2').value, saved.topics[0].mainTopic);
+    assert.equal(sheet.getCell('B2').value, saved.topics[0].questions.join('\n'));
+    assert.equal(sheet.getCell('B2').alignment.wrapText, true);
+  }
+  assert.match(completedGuides[1].plan.topics[0].questions[0], /Tu y vas/);
+  const longGuide = await post('spontaneous', { hours: 1, locales: ['en-US'] });
+  assert.equal(longGuide.status, 200);
+  const [longResult] = await longGuide.json();
+  const longPlan = spontaneousPlanSchema.parse(longResult.plan);
+  assert.equal(longPlan.topics.length, 60);
+  assert.ok(retriedRecentTopic);
+  const previousKeys = new Set(completedGuides[0].plan.topics.map(topic => topicKey(topic.mainTopic)));
+  assert.ok(longPlan.topics.every(topic => !previousKeys.has(topicKey(topic.mainTopic))));
+  const txtSettings = { directory: output, format: 'txt', fileName: 'Spontaneous_Recording', historyIds: [longResult.historyId] };
+  const savedTxt = await post('spontaneous/save', txtSettings);
+  assert.equal(savedTxt.status, 200);
+  const [txtFile] = await savedTxt.json();
+  assert.equal(txtFile.path, path.join(output, 'en-US_Spontaneous_Recording.txt'));
+  assert.equal(await readFile(txtFile.path, 'utf8'), spontaneousPlanText(longPlan));
+  const duplicateGuide = await post('spontaneous/save', txtSettings);
+  assert.equal(duplicateGuide.status, 200);
+  const [duplicateResult] = await duplicateGuide.json();
+  assert.match(duplicateResult.error, /not overwritten/);
+  assert.equal(await readFile(txtFile.path, 'utf8'), spontaneousPlanText(longPlan));
+  assert.equal((await fetch(`${url}history/${longResult.historyId}/exports/0`)).status, 200);
+
+  const localizedPrompt = 'Get someone’s attention quietly, then react with surprise.';
+  const localized = await post('generate', { ...brief, locales: ['fr-CA', 'ja-JP'], speakers: 1, oneSpeaker: true,
+    utteranceCount: 1, prompt: localizedPrompt, expressionTags: true, allowAdditionalTags: true });
+  assert.equal(localized.status, 200);
+  const localizedResults: ScriptGenerationResult = await localized.json();
+  for (const [locale, text] of [
+    ['fr-CA', '[whispering] Hé, viens voir deux secondes. [stammering] Voyons donc… c’est vrai, ça?!'],
+    ['ja-JP', '[whispering] ねえ、ちょっと。こっち見て。 [stammering] え…うそ、これ本物？！'],
+  ]) {
+    const instructions = calls.find(call => call.contentBrief === localizedPrompt && call.locale.includes(locale))?.instructions ?? '';
+    assert.ok(instructions.includes(`selected speech locale (${locale})`));
+    assert.match(instructions, /“Shh” and “Psst” as examples of what the speaker is doing, not words to copy/);
+    assert.match(instructions, /normal script and conversational register/);
+    assert.match(instructions, /“OMG” and “天啊” illustrate a spontaneous reaction, not mandatory wording/);
+    assert.match(instructions, /ellipsis \(\.\.\. or …\).*\?!.*!!!.*locally natural punctuation forms, placement, and spacing/);
+    assert.match(instructions, /roughly one in four utterances.*mix of cues/);
+    assert.deepEqual(localizedResults.find(result => 'script' in result && result.script.locale === locale),
+      { script: { locale, utterances: [{ speaker: 1, text }] } });
+  }
+
+  const toneRequest = { ...brief, locales: ['en-US'], speakers: 1, oneSpeaker: true,
+    utteranceCount: 1, prompt: 'Try alternate agent tones.', expressionTags: true, allowAdditionalTags: true,
+    expressionTagLists: { styles: ['cheerful', 'confident', 'curious', 'amused'], sounds: ['sighing'] } };
+  const [included]: ScriptGenerationResult = await (await post('generate', toneRequest)).json();
+  assert.ok('script' in included);
+  assert.match(included.script.utterances[0].text, /\[cheerful\].*\[confident\]/);
+  const [excluded]: ScriptGenerationResult = await (await post('generate', { ...toneRequest, excludeCallcenterTones: true })).json();
+  assert.ok('script' in excluded);
+  assert.match(excluded.script.utterances[0].text, /\[curious\].*\[amused\]/);
+  const toneCalls = calls.filter(call => call.contentBrief === toneRequest.prompt);
+  assert.equal(toneCalls.length, 3);
+  assert.doesNotMatch(toneCalls[0].instructions, /Exclude these Callcenter turns agent tones/);
+  assert.match(toneCalls[1].instructions, /Exclude these Callcenter turns agent tones: Apologetic, Reassuring, Empathetic, Generous, Attentive, Confident, Patient, Grateful, Cheerful/);
+  assert.match(toneCalls[1].instructions, /Suggested style names: curious, amused\./);
+  assert.match(toneCalls[2].instructions, /Replace excluded Callcenter tone tags: \[cheerful\], \[confident\]/);
+  const [stillExcluded]: ScriptGenerationResult = await (await post('generate', {
+    ...toneRequest, excludeCallcenterTones: true, prompt: 'Always return a Callcenter tone.',
+  })).json();
+  assert.ok('error' in stillExcluded && stillExcluded.error.includes('Excluded Callcenter tone tags remained after one correction'));
+  const [untaggedToneResult]: ScriptGenerationResult = await (await post('generate', {
+    ...toneRequest, excludeCallcenterTones: true, expressionTags: false,
+  })).json();
+  assert.ok('script' in untaggedToneResult);
+  assert.equal(untaggedToneResult.script.utterances[0].text, 'Wait, that was your bike?');
+  assert.match(calls.at(-1)?.instructions ?? '', /Avoid these deliveries even without tags/);
+  assert.equal((await post('generate', { ...toneRequest, excludeCallcenterTones: true,
+    expressionTagLists: { styles: ['cheerful'], sounds: [] } })).status, 400);
+  const customToneRequest = { ...toneRequest, prompt: 'Use a custom tone list.', excludeCallcenterTones: true,
+    callcenterAgentTones: ['Warm Welcome'], expressionTagLists: { styles: ['warm_welcome', 'cheerful', 'curious'], sounds: [] } };
+  const [customToneResult]: ScriptGenerationResult = await (await post('generate', customToneRequest)).json();
+  assert.ok('script' in customToneResult);
+  assert.match(customToneResult.script.utterances[0].text, /^\[cheerful\]/);
+  const customToneCalls = calls.filter(call => call.contentBrief === customToneRequest.prompt);
+  assert.equal(customToneCalls.length, 2);
+  assert.match(customToneCalls[0].instructions, /Exclude these Callcenter turns agent tones: Warm Welcome\./);
+  assert.match(customToneCalls[0].instructions, /Suggested style names: cheerful, curious\./);
+  assert.equal((await post('generate', { ...customToneRequest, callcenterAgentTones: ['Warm Welcome', 'warm_welcome'] })).status, 400);
+
+  const story = await post('generate', { ...brief, locales: ['en-US'], speakers: 1, oneSpeaker: true,
+    utteranceCount: 1, prompt: 'Tell one funny story.', expressionTags: true, allowAdditionalTags: true });
+  assert.equal(story.status, 200);
+  const [storyResult]: ScriptGenerationResult = await story.json();
+  assert.ok('script' in storyResult);
+  assert.match(storyResult.script.utterances[0].text, /\[laughing_harder\] walking a pig on a leash\. In a hat\. The pig\. Not the man\. \[bursts_out_laughing\]/);
+  assert.match(calls.at(-1)?.instructions ?? '', /Rhetorical questions.*inside an utterance/);
+  const storyCalls = calls.filter(call => call.contentBrief === 'Tell one funny story.');
+  assert.ok(storyCalls[0]?.creativeMix);
+  assert.deepEqual(storyCalls[0].creativeMix, storyCalls[1]?.creativeMix);
+  assert.equal(storyCalls.length, 2);
+  assert.match(storyCalls[1].instructions, /Only 0 of 1 utterances contained distinct style changes/);
+  const repeatedStyle = await post('generate', { ...brief, locales: ['en-US'], speakers: 1, oneSpeaker: true,
+    utteranceCount: 1, prompt: 'Only repeat the same style.', expressionTags: true, allowAdditionalTags: true });
+  const [repeatedStyleResult]: ScriptGenerationResult = await repeatedStyle.json();
+  assert.ok('error' in repeatedStyleResult && /Not enough multi-tag utterances after one correction/.test(repeatedStyleResult.error));
+  assert.equal(calls.filter(call => call.contentBrief === 'Only repeat the same style.').length, 2);
+  const repeatingBatchPrompt = 'Always repeat the same batch styles.';
+  const repeatingBatch = await post('generate', { ...toneRequest, prompt: repeatingBatchPrompt, utteranceCount: 6 });
+  const [repeatingBatchResult]: ScriptGenerationResult = await repeatingBatch.json();
+  assert.ok('error' in repeatingBatchResult);
+  assert.match(repeatingBatchResult.error, /Style tags were too repetitive after one correction/);
+  assert.equal(calls.filter(call => call.contentBrief === repeatingBatchPrompt).length, 2);
+
   assert.equal((await post('settings', { deployment: 'not/a/deployment' }, 'PUT')).status, 400);
   assert.deepEqual(await (await post('settings', { deployment: '  text-saved  ' }, 'PUT')).json(), {
     deployment: 'text-saved', source: 'saved', secureStorageAvailable,
@@ -877,6 +1525,27 @@ test('generates on the configured Azure connection, reports failed locales, and 
   server.removeListener('request', app);
   server.on('request', restarted.app);
   assert.deepEqual(await (await fetch(`${url}settings`)).json(), { deployment: 'text-saved', source: 'saved', secureStorageAvailable });
+  const savedHistory = await (await fetch(`${url}history`)).json() as { id: string; kind: string; status: string }[];
+  assert.ok(savedHistory.some(item => item.kind === 'generation-control' && item.status === 'completed'));
+  assert.ok(savedHistory.some(item => item.kind === 'script-save' && item.status === 'partial'));
+  const generationHistory = savedHistory.find(item => item.kind === 'generate' && item.status === 'completed');
+  assert.ok(generationHistory);
+  const generationDetail = await (await fetch(`${url}history/${generationHistory.id}`)).json();
+  assert.ok(generationDetail.input.settings.prompt);
+  assert.ok(generationDetail.output.locale);
+  assert.ok(generationDetail.output.utterances.length > 0);
+  const completeHistory = savedHistory.find(item => item.kind === 'generate' && item.status === 'completed' &&
+    'title' in item && item.title === 'Complete script · en-US');
+  assert.ok(completeHistory);
+  const completeExports = await (await fetch(`${url}history/${completeHistory.id}/exports`)).json();
+  assert.deepEqual(completeExports.map((item: { label: string }) => item.label), [
+    'Complete script (TXT)', 'Complete script (XLSX)', 'Complete script · Tag guide (TXT)',
+  ]);
+  const guideDownload = await fetch(`${url}history/${completeHistory.id}/exports/2`);
+  assert.equal(guideDownload.status, 200);
+  assert.match(await guideDownload.text(), /\[triumphant\] — Triumphant: Land firmly on the achievement\./);
+  const completeDetail = await (await fetch(`${url}history/${completeHistory.id}`)).json();
+  assert.equal(await (await fetch(`${url}history/${completeHistory.id}/exports/0`)).text(), scriptFileText(completeDetail.output, 1));
   const callsBeforeAll = calls.length;
   const all = await post('generate', { ...brief, locales: catalog.map(option => option.value) });
   assert.equal(all.status, 200);
@@ -942,5 +1611,24 @@ test('generates on the configured Azure connection, reports failed locales, and 
     assert.match(diagnostic, /Foundry Responses returned HTTP 400. Azure rejected the JSON output format/);
     assert.match(diagnostic, /01234567-89ab-cdef-0123-456789abcdef/);
     assert.doesNotMatch(diagnostic, /Provider detail|test-foundry-key|Mock rejected request/);
+    for (const [prompt, reason] of [
+      ['Mock Responses content filter', 'content-filter'],
+      ['Mock Responses refusal', 'model-refusal'],
+    ]) {
+      const response = await fetch(new URL('../recording-script/generate', url), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ consent: true, locale: 'fr-CA', agentGender: 'male', recordedRole: 'Agent',
+          domains: ['Travel'], totalCharacters: 600, prompt }),
+      });
+      assert.equal(response.status, 400);
+      assert.match(await response.text(), reason === 'content-filter' ? /filtered both/ : /declined this request/);
+      const log = await readFile(path.join(options.dataDir, 'recording-diagnostics.jsonl'), 'utf8');
+      assert.doesNotMatch(log, /Private refusal text|Mock Responses|test-foundry-key/);
+      const entry = JSON.parse(log.trim().split('\n').at(-1)!);
+      assert.equal(entry.requestId, response.headers.get('X-Recording-Request-Id'));
+      assert.equal(entry.reason, reason);
+      assert.deepEqual(entry.provider, { api: 'responses', azureStatus: 200 });
+      assert.equal(entry.attempt, reason === 'content-filter' ? 2 : 1);
+    }
   }
 });

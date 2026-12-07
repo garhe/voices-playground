@@ -46,10 +46,11 @@ ${operation === 'protect'
 export class Connection {
   private saved?: Credentials;
   readonly secrets = new Set<string>();
-  constructor(private store: Store, private environment: Partial<Credentials>) {
+  constructor(private store: Store, private environment: Partial<Credentials>, private managed = false) {
     if (environment.key) this.secrets.add(environment.key);
   }
   async load() {
+    if (this.managed) return;
     if (await this.store.exists('connection.json')) {
       const stored = storedSchema.parse(await this.store.read<unknown>('connection.json'));
       realtimeUrl(stored.endpoint, 'validation');

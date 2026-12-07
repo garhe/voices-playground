@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_EXPRESSION_TAG_LISTS as lists } from '../shared/scriptExpressionTags.js';
-import { scriptHasExpressionTags, scriptTagRequestSchema } from '../shared/scriptTags.js';
+import { scriptHasExpressionTags, scriptTagRequestSchema, type ScriptTagFileDetail } from '../shared/scriptTags.js';
 import { inspectScriptTags, processScriptTags, transformScriptTags } from '../server/scriptTags.js';
 
 test('AI selects only style tags; adding and removing them preserves Studio layout and spoken text', async () => {
@@ -50,9 +50,11 @@ test('mixed folders and file paths write sibling copies once, preserving encodin
     ]);
     const input = { action: 'remove', source: { type: 'paths', paths: [`"${a}"`, b, source] } } as const;
     const request = scriptTagRequestSchema.parse({ ...input, source: { ...input.source, paths: [...input.source.paths] } });
-    const result = await processScriptTags(request, new AbortController().signal);
+    const details: ScriptTagFileDetail[] = [];
+    const result = await processScriptTags(request, new AbortController().signal, undefined, detail => details.push(detail));
     assert.deepEqual(result.map(file => file.name), ['voice_NoTags.txt', 'second_NoTags.txt']);
     assert.deepEqual(await readFile(source), contents);
+    assert.deepEqual(details[0].changes, [{ line: 1, original: 'ja_001\t[calm] はい。', revised: 'ja_001\tはい。' }]);
     assert.deepEqual(await readFile(path.join(a, 'voice_NoTags.txt')), Buffer.from('\uFEFFja_001\tはい。\r\n', 'utf16le'));
     assert.equal(await readFile(path.join(b, 'second_NoTags.txt'), 'utf8'), 'id_001\tHi.\n');
     await assert.rejects(readFile(path.join(a, 'nested', 'skip_NoTags.txt')), { code: 'ENOENT' });

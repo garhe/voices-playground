@@ -10,13 +10,15 @@ import path from 'node:path';
 import ExcelJS from 'exceljs';
 import { createApp } from '../server/app.js';
 import {
-  assignRecordingIds, buildRecordingRows, countWords, DEFAULT_RECORDING_ID_START, parseRecordingDomains, recordingCharacterCount,
-  MAX_RECORDING_BRIEF_LENGTH, recordingDraftSchema, recordingGenerateSchema, recordingScriptText, recordingVariantKey, recordingVariants, type RecordingDraft, type RecordingScript,
-  recordingAnnotatedSubtypes, type RecordingAnnotatedSubtype,
+  assignRecordingDomainTopicIds, assignRecordingIds, buildRecordingRows, countWords, DEFAULT_RECORDING_ID_START, orderRecordingRowsByDomain, parseRecordingDomains, recordingCharacterCount, recordingDomainIdIssue, sortRecordingDomainsById,
+  MAX_RECORDING_BRIEF_LENGTH, recordingBatchRequestSchema, recordingDraftSchema, recordingGenerateSchema, recordingScriptText, recordingVariantKey, recordingVariants, type RecordingDraft, type RecordingScript,
+  recordingAgentAudioMs, recordingBufferedAudioTargetMs, recordingSpeechEstimator, usesRecordingBatches,
+  RECORDING_MS_PER_HOUR,
+  recordingAnnotatedSubtypes, recordingCallCategorySchema, type RecordingAnnotatedSubtype, type RecordingCallCategory,
 } from '../shared/recordingScript.js';
-import { DEFAULT_RECORDING_BRIEF, RecordingGenerationProgress, RecordingScript as RecordingScriptView } from '../src/RecordingScript.js';
-import { RecordingBatchScheduler } from '../src/recordingBatchScheduler.js';
-import { recordingContactIssue, recordingInstructions, recordingInterjectionIssue, recordingOpeningIssue, recordingSubtypeCoverage } from '../server/recordingScript.js';
+import { DEFAULT_RECORDING_BRIEF, RecordingGenerationProgress, RecordingScript as RecordingScriptView, syncRecordingDomainRows } from '../src/RecordingScript.js';
+import { RecordingBatchScheduler } from '../shared/recordingBatchScheduler.js';
+import { recordingContactIssue, recordingInstructions, recordingInterjectionIssue, recordingNumberReadabilityIssue, recordingOpeningIssue, recordingSubtypeCoverage } from '../server/recordingScript.js';
 
 const subtypePhrases = {
   organization: 'Cedar Supply', product: 'Swift Reader', title: 'Doctor', country: 'Canada',
@@ -95,6 +97,11 @@ test('gives the Agent spontaneous speech targets and both voices the selected lo
     assert.match(prompt, /leave many turns fluent/);
     assert.match(prompt, /supersedes old brief rules requiring a fixed opener on every reply/);
     assert.match(prompt, /silently read the conversation as a phone exchange/);
+    assert.match(prompt, /Spell a word or name only when there is a concrete risk of getting it wrong over the phone/);
+    assert.match(prompt, /Make that reason audible before the spelling/);
+    assert.match(prompt, /Do not spell ordinary local words or familiar names with no actual ambiguity/);
+    assert.match(prompt, /For every domain and locale, check why this person would use the phone/);
+    assert.match(prompt, /Do not make a seated diner call support to fix a table QR menu or get a nearby server/);
     assert.match(prompt, /Both speakers should use common local terms that name the actual place, object, or action/);
     assert.match(prompt, /review both speakers turn by turn for word choice in the selected locale/);
     assert.match(prompt, /pickup point, branch, staffed counter and locker are not interchangeable/);
@@ -102,11 +109,17 @@ test('gives the Agent spontaneous speech targets and both voices the selected lo
     assert.match(prompt, /Never say just a department name followed by digits/);
     assert.match(prompt, /line itself should make it clear who the number reaches and that it can be called/);
     assert.match(prompt, /if giving an extension, identify it as an extension/);
+    assert.match(prompt, /easy to read aloud; avoid zero padding.*Apply this to both speakers/);
+    assert.match(prompt, /short account references or last four digits to full account numbers or IBANs/);
+    assert.match(prompt, /at most 4 consecutive zeros.*at least 8 digits, no more than half may be zeros/);
+    assert.match(prompt, /Preserve locally required prefixes and reserved phone ranges/);
+    assert.match(prompt, /ordinary dates, times, amounts, and quantities are not subject to the identifier limit/);
     assert.match(prompt, /Make warmth, patience, and professionalism audible in the Agent’s words/);
     assert.match(prompt, /genuine enthusiasm.*calm, specific compassion/);
     assert.match(prompt, /warm local greeting, their fictional name, and a question asking how they can help/);
-    assert.match(prompt, /Review the Agent lines with their tone labels hidden.*Rewrite bare introductions, clipped requests, and abrupt closings/);
-    assert.match(prompt, /readable local fictional names and pronounceable standalone \.com domains/);
+    assert.match(prompt, /Review the Agent lines with their tone labels hidden.*Rewrite bare introductions and clipped requests/);
+    assert.match(prompt, /read the last Customer turn and final Agent reply aloud together/);
+    assert.match(prompt, /Local endings such as \.co\.kr, subdomains, and native-script domains are fine where natural/);
   }
   for (const locale of ['zh-HK', 'zh-Hant-HK', 'yue-HK'])
     assert.match(recordingInstructions('Agent', locale), /colloquial written Cantonese for both voices/);
@@ -115,14 +128,65 @@ test('gives the Agent spontaneous speech targets and both voices the selected lo
   assert.doesNotMatch(recordingInstructions('Agent', 'zh-CN'), /colloquial written Cantonese|everyday spoken Vietnamese|điểm nhận hàng/);
   for (const locale of ['zh-CN', 'zh-Hans-CN'])
     assert.match(recordingInstructions('Agent', locale), /取餐台的电话是.*您可以先打服务台的电话/);
+  assert.match(DEFAULT_RECORDING_BRIEF, /short, varied fictional phone numbers and identifiers.*easy to read aloud/);
+});
+
+test('rejects zero-heavy spoken references without limiting normal numbers and dates', () => {
+  const row = (content: string, role = 'Agent'): RecordingDraft['rows'][number] => ({
+    conversation: 1, scenario: 'Banking — account question', role, content, tone: 'Attentive',
+  });
+  const issue = (item: RecordingDraft['rows'][number]) => recordingNumberReadabilityIssue({ rows: [item] });
+  const reported = 'EE00 0000 0000 0000 3814';
+  for (const role of ['Agent', 'Customer']) {
+    assert.match(issue(row(`The demo account is ${reported}.`, role)) ?? '', /consecutive zeros/);
+    assert.match(issue({ ...row(`The demo account is ${reported}.`, role), accountNumber: reported }) ?? '', /consecutive zeros/);
+    assert.match(issue(row(`帳號${reported}。`, role)) ?? '', /consecutive zeros/);
+  }
+  for (const value of [
+    'EE００ ００００ ００００ ００００ ３８１４',
+    '٠٠٠٠ ٠٠٠٠ ٣٨١٤',
+    '०००० ०००० ३८१४',
+    'AB𝟘𝟘𝟘𝟘𝟘1234',
+    'AC12000003456',
+    'AC10001010',
+    '+12000000001',
+  ]) {
+    assert.match(issue(row(`Reference ${value}.`)) ?? '', /consecutive zeros/, value);
+  }
+  assert.match(issue({ ...row('Please use 202-555-00000.'), phoneNumber: '202-555-00000' }) ?? '', /consecutive zeros/);
+  assert.match(issue({ ...row('Your reference is 1000000000.'), accountNumber: '1000000000' }) ?? '', /consecutive zeros/);
+  assert.match(issue({ ...row('Use code AA00000B.'), spokenSubtypes: { formattedId: 'AA00000B' } }) ?? '', /consecutive zeros/);
+  assert.match(issue({ ...row('The postal code is 00000.'), spokenSubtypes: { postalCode: '00000' } }) ?? '', /consecutive zeros/);
+  assert.equal(issue({ ...row('There is no account number here.'), accountNumber: reported }), undefined);
+  assert.equal(issue({ ...row('The case is AC1000101.'), caseNumber: 'AC1000101' }), undefined);
+  for (const content of [
+    'Reference AC1200003456.',
+    'Reference AC10101010.',
+    'Please call 202-555-0143.',
+    'The amount is 1 000 000 000 or 1000000000.',
+    'The value is 10000101.',
+    'There are 1 0000 0001 items.',
+    'The fraction is 0.00000001 or 0,00000001.',
+    'The timestamp is 2000-01-01 10:00.',
+    'The compact date is 20000101.',
+    'Open https://cedar-returns.com/0000000000.',
+  ]) assert.equal(issue(row(content)), undefined, content);
+  assert.equal(issue({
+    ...row('The value is 10000101.'),
+    spokenSubtypes: { cardinal: '10000101' },
+  }), undefined);
+  assert.equal(issue({
+    ...row('The code is AA00B000C00.'),
+    spokenSubtypes: { formattedId: 'AA00B000C00' },
+  }), undefined);
 });
 
 test('counts Agent interjections once per call and supports attached clause-final particles', () => {
   const examples = [
     ['Oh, I can check that.', 'Oh'],
     ['我幫你睇睇呀。', '呀'],
-    ['Em xem giúp mình nha.', 'nha'],
-    ['Ah, je regarde ça.', 'Ah'],
+    ['Da\u0323, em xem lại nhé.', 'Dạ'],
+    ['Sì, apra conto-luna.it. Ah, lo trova lì.', 'Ah'],
     ['我哋收到嘅，會幫你跟進。', '嘅'],
     ['Das geht, ach, erst am Montag.', 'ach'],
     ['確認しますね。', 'ね'],
@@ -200,10 +264,22 @@ test('requires separate 10% Agent-spoken contact and reference coverage, roundin
   const repeated = draft(11, 1, 1);
   repeated.rows.splice(2, 0, { ...repeated.rows[1] });
   assert.match(recordingContactIssue(repeated) ?? '', /at least 2.*Found 1 address calls/);
-  for (const email of ['assistance@example.fr', 'help@example.com', 'help@cedar-returns.test', 'help@service.cedar-returns.com', 'help@cedar-returns.com.net']) {
+  for (const email of ['help@example.com', 'help@mail.example.com', 'help@cedar-returns.test', 'help@-cedar.co.kr']) {
     const localized = draft(1, 0, 0);
     localized.rows[1].content = email;
-    assert.match(recordingContactIssue(localized) ?? '', /standalone \.com email domains/);
+    assert.match(recordingContactIssue(localized) ?? '', /valid fictional email domain/);
+  }
+  for (const [email, website] of [
+    ['help@haedam-support.co.kr', 'https://help.haedam-support.co.kr/returns'],
+    ['문의@해담안내.한국', '해담지원.한국'],
+    ['aide@service.atelier-lune.fr', 'service.atelier-lune.fr'],
+  ]) {
+    const localized = draft(2, 1, 1);
+    localized.rows[1].content = localized.rows[1].content.replace('team0@cedar-returns.com', email) + ' Attach receipt.pdf.';
+    localized.rows[3].content = `See ${website}.`;
+    assert.equal(recordingContactIssue(localized), undefined, `${email} and ${website}`);
+    localized.rows[1].content += ` Or visit ${website}.`;
+    assert.match(recordingContactIssue(localized) ?? '', /at most one email or website address per call/);
   }
   const separateCalls = draft(2, 1, 1, 0);
   separateCalls.rows[3].content += ' Track your return at https://www.cedar-returns.com/returns.';
@@ -227,6 +303,17 @@ test('requires separate 10% Agent-spoken contact and reference coverage, roundin
     assert.ok(buildRecordingRows(localized, 'en-US', 'Agent').every(row => !('spokenAddress' in row)));
   }
   const missingReferences = draft(11, 1, 2);
+  const nativeReferences = draft(2, 1, 1);
+  Object.assign(nativeReferences.rows[1], {
+    content: 'Write team0@cedar-returns.com. ١ Cedar Lane، Testville. ＋٩٧١‑٥٠‑٥٥٥‑٠١٤٣؛ حساب １２３４／٥٦، مرجع أ–٨٣. Please have your ＩＤ ready.',
+    spokenAddress: '١ Cedar Lane، Testville',
+    phoneNumber: '+٩٧١‑٥٠‑٥٥٥‑٠١٤٣',
+    accountNumber: '1234/٥٦',
+    caseNumber: 'أ–٨٣',
+  });
+  assert.equal(recordingContactIssue(nativeReferences), undefined);
+  nativeReferences.rows[1].accountNumber = '1235/٥٦';
+  assert.match(recordingContactIssue(nativeReferences) ?? '', /complete spoken value exactly into accountNumber/);
   const secondAgent = missingReferences.rows[3];
   delete secondAgent.phoneNumber;
   delete secondAgent.accountNumber;
@@ -279,8 +366,8 @@ test('validates the cumulative 10% Agent-first quota and the spoken introduction
       ];
     }).flat(),
   });
-  const issue = (value: RecordingDraft, prior?: { calls: number; agentStarts: number }) =>
-    recordingOpeningIssue(value, buildRecordingRows(value, 'zh-HK', 'Agent'), prior);
+  const issue = (value: RecordingDraft, prior?: { calls: number; agentStarts: number }, locale = 'zh-HK') =>
+    recordingOpeningIssue(value, buildRecordingRows(value, locale, 'Agent'), locale, prior);
   assert.equal(issue(draft(10, 1)), undefined);
   assert.match(issue(draft(11, 1)) ?? '', /Start exactly 2 of these 11 calls/);
   assert.equal(issue(draft(4, 0), { calls: 4, agentStarts: 1 }), undefined);
@@ -292,6 +379,24 @@ test('validates the cumulative 10% Agent-first quota and the spoken introduction
   const missingQuestion = draft(1, 1);
   missingQuestion.rows[0].content = '我是小林。';
   assert.match(issue(missingQuestion) ?? '', /help question/);
+  for (const [locale, introductionName, content] of [
+    ['el-GR', 'Μαρία', 'Γεια σας, είμαι η Μαρία. Πώς μπορώ να σας βοηθήσω;'],
+    ['el-GR', 'Μαρία', 'Είμαι η Μαρία. «Πώς μπορώ να σας βοηθήσω\u037E»'],
+    ['ar-AE', 'ليلى', 'أنا ليلى، كيف أقدر أساعدك؟\u200F'],
+    ['hy-AM', 'Անի', 'Ես Անին եմ։ Ինչպե՞ս կարող եմ օգնել։'],
+  ]) {
+    const local = draft(1, 1);
+    Object.assign(local.rows[0], { introductionName, content });
+    assert.equal(issue(local, undefined, locale), undefined, locale);
+    local.rows[1].role = 'Agent';
+    assert.match(issue(local, undefined, locale) ?? '', /let the Customer reply/);
+  }
+  const notGreek = draft(1, 1);
+  Object.assign(notGreek.rows[0], { introductionName: 'Sam', content: 'I’m Sam. I can help;' });
+  assert.match(issue(notGreek, undefined, 'en-US') ?? '', /help question/);
+  const followedByStatement = draft(1, 1);
+  Object.assign(followedByStatement.rows[0], { introductionName: 'Անի', content: 'Ես Անին եմ։ Ինչպե՞ս կարող եմ օգնել։ Ես այստեղ եմ։' });
+  assert.match(issue(followedByStatement, undefined, 'hy-AM') ?? '', /help question/);
 });
 
 test('builds rows with per-conversation turns, recorded-role tones and IDs that restart in each file', () => {
@@ -316,6 +421,127 @@ test('builds rows with per-conversation turns, recorded-role tones and IDs that 
   assert.deepEqual(assignRecordingIds(scripts, '1', '').map(script => script.rows.map(row => row.id)), [['1', '2', '3'], ['1']]);
 });
 
+test('assigns Agent IDs by domain, conversation and Agent line, restarting per workbook', () => {
+  const domains = ['Banking', 'Financial Services', 'Food Delivery', 'Hospitality', 'Insurance', 'Medical',
+    'Online Shopping', 'Restaurant', 'Spa', 'Telecom', 'Tour', 'Travel'];
+  const row = (scenario: string, turn: number, role: string) => ({ id: '', scenario, turn, role, content: 'Hello.', tone: '', wordCount: 1 });
+  const script: RecordingScript = { locale: 'en-US', rows: [
+    ...domains.flatMap(domain => [
+      row(`${domain} — First call`, 1, 'Customer'), row(`${domain} — First call`, 2, 'Agent'),
+      row(`${domain} — First call`, 3, 'Customer'), row(`${domain} — First call`, 4, 'Agent'),
+    ]),
+    row('banking — Second call', 1, 'Agent'), row('banking — Second call', 2, 'Customer'), row('banking — Second call', 3, 'Agent'),
+    row('Banking — Third call', 1, 'Agent'), row('Food Delivery — Second call', 1, 'Agent'),
+  ] };
+  const numbered = assignRecordingDomainTopicIds(script, '0009', 'Agent');
+  assert.deepEqual(numbered.rows.filter(item => item.id).map(item => item.id), [
+    '4001000101', '4001000102', '4002000101', '4002000102', '4003000101', '4003000102',
+    '4004000101', '4004000102', '4005000101', '4005000102', '4006000101', '4006000102',
+    '4007000101', '4007000102', '4008000101', '4008000102', '4009000101', '4009000102',
+    '4010000101', '4010000102', '4011000101', '4011000102', '4012000101', '4012000102',
+    '4001000201', '4001000202', '4001000301', '4003000201',
+  ]);
+  assert.ok(numbered.rows.filter(item => item.role === 'Customer').every(item => item.id === ''));
+  assert.deepEqual(assignRecordingDomainTopicIds({ ...script, locale: 'ja-JP', agentGender: 'female' }, '9', 'Agent').rows, numbered.rows);
+  assert.deepEqual(assignRecordingDomainTopicIds(script, '0009', 'Customer'), assignRecordingIds([script], '0009', 'Customer')[0]);
+  assert.deepEqual(assignRecordingDomainTopicIds(script, '0009', '').rows.slice(0, 4).map(item => item.id),
+    ['0009', '4001000101', '0011', '4001000102']);
+  assert.match(recordingScriptText(numbered, 'Agent'), /^4001000101\tBanking — First call\t2\tAgent\t/m);
+  assert.match(recordingDomainIdIssue(['Custom']) ?? '', /Sequential IDs/);
+  assert.throws(() => assignRecordingDomainTopicIds({ ...script, rows: [row('Custom — Example', 1, 'Agent')] }, '1', 'Agent'), /Sequential IDs/);
+  assert.throws(() => assignRecordingDomainTopicIds({ ...script, rows: Array.from({ length: 100 }, (_, index) =>
+    row('Banking — Long call', index + 1, 'Agent')) }, '1', 'Agent'), /More than 99 Agent lines/);
+  const overrides = new Map([
+    ['banking', { code: '0015', firstTopic: '0042' }],
+    ['custom', { code: '0080', firstTopic: '7' }],
+  ]);
+  const custom = { ...script, rows: [
+    row('Banking — First call', 1, 'Agent'), row('Custom — First call', 1, 'Agent'),
+    row('Banking — Second call', 1, 'Agent'), row('Custom — Second call', 1, 'Agent'),
+  ] };
+  assert.deepEqual(assignRecordingDomainTopicIds(custom, '1', 'Agent', overrides).rows.map(item => item.id),
+    ['0015004201', '0080000701', '0015004301', '0080000801']);
+  assert.equal(recordingDomainIdIssue(['Banking', 'Custom'], overrides), undefined);
+  const changed = (code: string, firstTopic = '0001') => new Map(overrides).set('custom', { code, firstTopic });
+  assert.match(recordingDomainIdIssue(['Banking', 'Custom'], changed('0015')) ?? '', /both use domain ID 0015/);
+  assert.match(recordingDomainIdIssue(['Custom'], changed('800')) ?? '', /4-digit domain ID/);
+  for (const topic of ['', '0000', '10000', '2.5', '000005', '000900']) {
+    assert.match(recordingDomainIdIssue(['Custom'], changed('0080', topic)) ?? '', /starting Topic ID/);
+  }
+  assert.throws(() => assignRecordingDomainTopicIds(custom, '1', 'Agent', changed('0080', '9999')), /4-digit topic IDs/);
+  const continuation: RecordingScript = { locale: 'en-US', rows: [
+    row('Banking — Continue', 1, 'Customer'), row('Banking — Continue', 2, 'Agent'),
+    row('Banking — Continue', 3, 'Customer'), row('Banking — Continue', 4, 'Agent'),
+    row('Custom — Continue', 1, 'Agent'),
+    row('Banking — Next', 1, 'Agent'),
+    row('Custom — Next', 1, 'Agent'),
+  ] };
+  const continuationIds = changed('0080', '001207').set('banking', { code: '4001', firstTopic: '000905' });
+  const continued = assignRecordingDomainTopicIds(continuation, '1', 'Agent', continuationIds);
+  assert.deepEqual(continued.rows.map(({ id, turn }) => [id, turn]),
+    [['', 1], ['4001000905', 2], ['', 3], ['4001000906', 4], ['0080001207', 1], ['4001001001', 1], ['0080001301', 1]]);
+  assert.throws(() => assignRecordingDomainTopicIds(continuation, '1', 'Agent',
+    new Map(continuationIds).set('banking', { code: '4001', firstTopic: '000999' })), /past 99/);
+  assert.deepEqual(sortRecordingDomainsById(['4009', '', '4012', '0008', '1000', '3'].map(code => ({ code }))).map(row => row.code),
+    ['0008', '1000', '4009', '4012', '', '3']);
+});
+
+test('syncs the editable domain list with the ID editor while preserving matching settings', () => {
+  const existing = [
+    { key: 0, name: 'Banking', code: '0123', firstTopic: '0045' },
+    { key: 1, name: 'Travel', code: '4012', firstTopic: '0001' },
+  ];
+  let nextKey = 2;
+  const rows = syncRecordingDomainRows('Telecom; banking, Custom, ', existing, () => nextKey++);
+  assert.deepEqual(rows, [
+    { key: 2, name: 'Telecom', code: '4010', firstTopic: '0001' },
+    { key: 0, name: 'banking', code: '0123', firstTopic: '0045' },
+    { key: 3, name: 'Custom', code: '', firstTopic: '0001' },
+  ]);
+  assert.deepEqual(sortRecordingDomainsById(rows).map(row => row.name), ['banking', 'Telecom', 'Custom']);
+  assert.deepEqual(syncRecordingDomainRows('', rows, () => nextKey++), []);
+});
+
+test('orders interleaved subtopics by configured domain ID without changing dialogue turns', () => {
+  const call = (scenario: string, roles: string) => Array.from(roles, (role, index) => ({
+    id: '', scenario, turn: index + 1, role: role === 'A' ? 'Agent' : 'Customer',
+    content: `${scenario} ${index + 1}`, tone: '', wordCount: 1,
+  }));
+  const late = call('Banking — Card', 'CA');
+  const first = call('Travel — Hotel', 'ACA');
+  const next = call('travel — Flight', 'CACA');
+  const uncoded = call('Other — Delivery', 'CA');
+  const rows = [...late, ...first, ...uncoded, ...next];
+  const overrides = new Map([['travel', { code: '0010', firstTopic: '0042' }]]);
+  const ordered = orderRecordingRowsByDomain(rows, overrides);
+  assert.deepEqual(ordered, [...first, ...next, ...late, ...uncoded]);
+  const script: RecordingScript = { locale: 'en-US', rows: ordered.slice(0, -uncoded.length) };
+  const numbered = assignRecordingDomainTopicIds(script, '1', 'Agent', overrides);
+  assert.deepEqual(numbered.rows.map(({ id, turn }) => [id, turn]), [
+    ['0010004201', 1], ['', 2], ['0010004202', 3],
+    ['', 1], ['0010004301', 2], ['', 3], ['0010004302', 4],
+    ['', 1], ['4001000101', 2],
+  ]);
+  assert.deepEqual(recordingScriptText(numbered, 'Agent').trimEnd().split('\r\n').slice(1).map(line => line.split('\t').slice(0, 3)),
+    numbered.rows.map(({ id, scenario, turn }) => [id, scenario, String(turn)]));
+  const [sequential] = assignRecordingIds([{ ...script, rows: ordered }], '01', 'Customer');
+  assert.deepEqual(sequential.rows.filter(row => row.id).map(({ id, scenario, turn }) => [id, scenario, turn]),
+    [['01', first[0].scenario, 2], ['02', next[0].scenario, 1], ['03', next[0].scenario, 3],
+      ['04', late[0].scenario, 1], ['05', uncoded[0].scenario, 1]]);
+});
+
+test('estimates Agent speech by script and excludes Customer lines', () => {
+  assert.equal(recordingBufferedAudioTargetMs(1), 3_960_000);
+  assert.equal(recordingBufferedAudioTargetMs(0.01), 39_600);
+  assert.equal(recordingSpeechEstimator('zh-CN')('你好'), 480);
+  assert.equal(recordingSpeechEstimator('ja-JP')('カナかな'), 600);
+  assert.equal(recordingSpeechEstimator('ko-KR')('안녕'), 420);
+  assert.equal(recordingSpeechEstimator('th-TH')('สวัสดี'), 340);
+  assert.equal(recordingSpeechEstimator('en-US')('Thank you.'), 980);
+  const row = { id: '', scenario: 'Test', turn: 1, role: 'Agent', content: '你好', tone: '', wordCount: 1 };
+  assert.equal(recordingAgentAudioMs([row, { ...row, role: 'Customer', content: '你好你好你好' }], 'zh-CN'), 480);
+});
+
 test('generates and saves recording scripts through the Recording script routes', async t => {
   const savedEnv = { ...process.env };
   process.env.AZURE_SPEECH_REGION = 'eastus';
@@ -338,14 +564,17 @@ test('generates and saves recording scripts through the Recording script routes'
   })));
   const specs: {
     locale: string; recordedRole: string; contentBrief: string; domains: string[];
-    totalCharacters?: number; previousAttemptProblem?: string; agentGender?: string; customerGender?: string; previousScenarios?: string[];
+    totalCharacters?: number; estimatedAgentAudioSeconds?: number;
+    previousAttemptProblem?: string; agentGender?: string; customerGender?: string; previousScenarios?: string[];
     batchNumber?: number; scenarioFocus?: string;
     previousAgentReplies?: { scenario: string; turn: number; content: string }[];
     priorOpenings?: { calls: number; agentStarts: number };
     priorDigitalContacts?: { calls: number; emails: number; websites: number };
     priorSubtypes?: { calls: number; counts: Partial<Record<RecordingAnnotatedSubtype, number>> };
+    priorCallCategories?: Partial<Record<RecordingCallCategory, number>>;
   }[] = [];
   let simulateTimeout = true;
+  let blockRoutine = false;
   const parallelGate = new AbortController();
   const parallelWorkbooks = [
     { locale: parallelLocales[0], agentGender: 'female' as const },
@@ -362,8 +591,14 @@ test('generates and saves recording scripts through the Recording script routes'
     assert.match(body.messages[0].content, /tone/);
     assert.match(body.messages[0].content, /Make warmth, patience, and professionalism audible in the Agent’s words/);
     assert.match(body.messages[0].content, /Review the Agent lines with their tone labels hidden/);
+    assert.match(body.messages[0].content, /The final Agent reply must respond directly to what the caller just said and fit the outcome established in that call/);
+    assert.match(body.messages[0].content, /a brief local acknowledgment can be the whole reply/);
+    assert.match(body.messages[0].content, /never stretch a closing to meet a length or coverage target/);
     assert.match(body.messages[0].content, /In at least 70% of calls/);
     assert.match(body.messages[0].content, /All coverage targets apply only to the Agent, even when another role is recorded/);
+    assert.match(body.messages[0].content, /approximate shares, not strict quotas/);
+    assert.match(body.messages[0].content, /supportive, understanding, and professional even when the Customer is angry/);
+    for (const category of recordingCallCategorySchema.options) assert.ok(body.messages[0].content.includes(category));
     assert.match(body.messages[0].content, /even with a narrow topic selection/);
     if (spec.locale === 'zh-HK') assert.match(body.messages[0].content, /colloquial written Cantonese for both voices/);
     assert.match(body.messages[0].content, /For every locale, write dialogue that sounds like a real local phone conversation/);
@@ -387,7 +622,12 @@ test('generates and saves recording scripts through the Recording script routes'
     assert.match(body.messages[0].content, /dividing the target by the number of domains/);
     if (spec.batchNumber) {
       assert.equal(spec.domains.length, 1);
-      assert.ok(spec.totalCharacters > 0 && spec.totalCharacters <= 1800);
+      if (spec.estimatedAgentAudioSeconds !== undefined) {
+        assert.ok(spec.estimatedAgentAudioSeconds > 0 && spec.estimatedAgentAudioSeconds <= 90);
+        assert.equal(spec.totalCharacters, undefined);
+      } else {
+        assert.ok(spec.totalCharacters !== undefined && spec.totalCharacters > 0 && spec.totalCharacters <= 1800);
+      }
       assert.ok(spec.agentGender === 'female' || spec.agentGender === 'male');
       assert.equal(spec.customerGender, spec.agentGender === 'female' ? 'male' : 'female');
       if (spec.contentBrief === 'Throttled batch test.') {
@@ -399,8 +639,20 @@ test('generates and saves recording scripts through the Recording script routes'
       if (spec.contentBrief === 'Invalid batch draft test.') {
         return Response.json({ choices: [{ finish_reason: 'stop', message: { content: '{}' } }] });
       }
-      if (spec.contentBrief === 'Filtered batch test.') {
-        return Response.json({ choices: [{ finish_reason: 'content_filter', message: { content: null } }] });
+      if (spec.contentBrief === 'Filtered batch test.'
+        || (spec.contentBrief === 'Recover batch test.' && spec.batchNumber === 2)
+        || (blockRoutine && spec.contentBrief.startsWith('Write new fictional customer-service calls'))) {
+        return Response.json({ choices: [{ finish_reason: 'content_filter' }] }, {
+          headers: { 'apim-request-id': '01234567-89ab-cdef-0123-456789abcdef' },
+        });
+      }
+      if (spec.contentBrief === 'Refused batch test.') {
+        return Response.json({ choices: [{ finish_reason: 'stop', message: { refusal: 'Private model refusal text' } }] }, {
+          headers: { 'x-request-id': 'Private invalid request ID' },
+        });
+      }
+      if (spec.contentBrief === 'Blocked batch test.') {
+        return Response.json({ error: { code: 'content_filter', message: 'Private provider response' } }, { status: 400 });
       }
       if (spec.contentBrief === 'Parallel batch test.' && spec.batchNumber === 1) {
         const key = recordingVariantKey({ locale: spec.locale, agentGender: spec.agentGender });
@@ -409,7 +661,7 @@ test('generates and saves recording scripts through the Recording script routes'
         gate.abort();
         await waitForGate(parallelGate);
       }
-      if (spec.batchNumber === 2 && simulateTimeout) {
+      if (spec.batchNumber === 2 && spec.estimatedAgentAudioSeconds === undefined && simulateTimeout) {
         simulateTimeout = false;
         throw new DOMException('Mock timeout', 'TimeoutError');
       }
@@ -417,21 +669,35 @@ test('generates and saves recording scripts through the Recording script routes'
       const priorDigital = spec.priorDigitalContacts;
       const target = Math.ceil((priorDigital.calls + 4) / 20);
       assert.equal(spec.priorSubtypes.calls, priorDigital.calls);
+      const categoryOptions = recordingCallCategorySchema.options;
+      const expectedCategories: Partial<Record<RecordingCallCategory, number>> = {};
+      for (let index = 0; index < priorDigital.calls; index++) {
+        const category = categoryOptions[index % categoryOptions.length];
+        expectedCategories[category] = (expectedCategories[category] ?? 0) + 1;
+      }
+      assert.deepEqual(spec.priorCallCategories ?? {}, expectedCategories);
       const needsSubtypes = (spec.priorSubtypes.counts.organization ?? 0) < target;
       const rows: RecordingDraft['rows'] = Array.from({ length: 24 }, (_, index) => {
         const conversation = Math.floor(index / 6) + 1;
         const variant = spec.contentBrief === 'Parallel batch test.' ? `${spec.agentGender} ` : '';
         const scenario = `${spec.domains[0]} — ${variant}Batch ${spec.batchNumber} case ${conversation}`;
-        const chars = Math.floor(spec.totalCharacters / 24) + Number(index < spec.totalCharacters % 24);
+        const targetChars = spec.totalCharacters ?? 0;
+        const chars = Math.floor(targetChars / 24) + Number(index < targetChars % 24);
         const contact = (target > priorDigital.emails ? 'Write help@cedar-returns.com. ' : '') + 'Visit 8 Cedar Lane, Testville.';
         const interjection = index % 6 === 0 && conversation <= 3 ? 'Oh' : undefined;
         const detail = (interjection ? `${interjection}, ` : '') + (index === 0 ? contact : index === 1 ? referenceSpeech.trimStart() + acronymSpeech
           : index === 6 && target > priorDigital.websites ? 'Visit cedar-returns.com/returns.' : '')
           + (index === 2 && needsSubtypes ? `${subtypeSpeech}. ` : '');
         return [
-          { conversation, scenario, role: 'Customer', content: index === 2 && needsSubtypes ? 'Grove pickup still open?' : 'I need help.', tone: '' },
+          {
+            conversation, scenario, role: 'Customer',
+            content: index === 2 && needsSubtypes ? 'Grove pickup still open?' : 'I need help.',
+            tone: spec.recordedRole === 'Customer' ? 'Concerned' : '',
+            ...(index % 6 === 0 ? { callCategory: categoryOptions[(priorDigital.calls + conversation - 1) % categoryOptions.length] } : {}),
+          },
           { conversation, scenario, role: 'Agent',
-            content: detail + 'A'.repeat(Math.max(0, chars - detail.length)), tone: 'Attentive',
+            content: detail + (spec.estimatedAgentAudioSeconds !== undefined ? ' I can go over the details with you now.' : '')
+              + (chars > detail.length ? (detail ? ' ' : '') + 'A'.repeat(Math.max(1, chars - detail.length - Number(!!detail))) : ''), tone: 'Attentive',
             ...(index === 0 ? { spokenAddress: '8 Cedar Lane, Testville', addressLocality: 'Testville' } : {}),
             ...(index === 1 ? { ...references, spokenAcronym: 'ID' } : {}),
             ...(index === 2 && needsSubtypes ? { spokenSubtypes: subtypePhrases } : {}),
@@ -439,6 +705,9 @@ test('generates and saves recording scripts through the Recording script routes'
           },
         ];
       }).flat();
+      if (spec.contentBrief === 'Zero-heavy batch always.' ||
+          (spec.contentBrief === 'Zero-heavy batch first.' && !spec.previousAttemptProblem))
+        rows[0].content += ' The demo account is EE00 0000 0000 0000 3814.';
       assert.ok(spec.priorOpenings);
       const { calls, agentStarts } = spec.priorOpenings;
       if (Math.ceil((calls + 4) / 10) > agentStarts) {
@@ -478,6 +747,8 @@ test('generates and saves recording scripts through the Recording script routes'
     if (spec.contentBrief === 'Missing contacts first.' && !spec.previousAttemptProblem) {
       return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ rows }) } }] });
     }
+    if (spec.contentBrief === 'Zero-heavy first.' && !spec.previousAttemptProblem)
+      contactRows[1].content += ' The demo account is EE00 0000 0000 0000 3814.';
     if (!missingRole && spec.contentBrief !== 'Uneven agent dialogue.' && (spec.contentBrief !== 'Missing opening first.' || spec.previousAttemptProblem)) {
       contactRows.splice(2, 0, { ...rows[2], role: 'Agent', content: 'This is Sam. How can I help?', tone: 'Cheerful', introductionName: 'Sam' });
     }
@@ -512,6 +783,12 @@ test('generates and saves recording scripts through the Recording script routes'
   const generated = await post('generate', request);
   assert.equal(generated.status, 200);
   const script: RecordingScript = await generated.json();
+  const historyUrl = `http://127.0.0.1:${address.port}/api/script-generation/history`;
+  const generationHistory = await (await fetch(historyUrl)).json() as { id: string; kind: string; status: string }[];
+  const savedGeneration = generationHistory.find(item => item.kind === 'recording-generate' && item.status === 'completed');
+  assert.ok(savedGeneration);
+  const generationDetail = await (await fetch(`${historyUrl}/${savedGeneration.id}`)).json();
+  assert.deepEqual(generationDetail.output, script);
   assert.deepEqual(script.rows.map(row => [row.id, row.turn, row.role, row.tone, row.wordCount]),
     [['', 1, 'Customer', '', 4], ['', 2, 'Agent', 'Apologetic', countWords(script.rows[1].content, 'en-US')],
       ['', 1, 'Agent', 'Cheerful', countWords(script.rows[2].content, 'en-US')],
@@ -538,6 +815,13 @@ test('generates and saves recording scripts through the Recording script routes'
   const acronymRetried = await post('generate', { ...request, prompt: 'Missing acronym first.' });
   assert.equal(acronymRetried.status, 200);
   assert.match(specs.at(-1)?.previousAttemptProblem ?? '', /At least 1 of 2 calls need an Agent-spoken acronym.*found 0/);
+  const beforeZeroRetry = specs.length;
+  const numberRetried = await post('generate', { ...request, prompt: 'Zero-heavy first.' });
+  assert.equal(numberRetried.status, 200, await numberRetried.clone().text());
+  assert.equal(specs.length, beforeZeroRetry + 2);
+  assert.match(specs.at(-1)?.previousAttemptProblem ?? '', /more than 4 consecutive zeros/);
+  const readableScript: RecordingScript = await numberRetried.json();
+  assert.ok(readableScript.rows.every(row => !row.content.includes('EE00 0000 0000 0000 3814')));
 
   const retried = await post('generate', { ...request, prompt: 'Wrong role first.', agentGender: 'female' });
   assert.equal(retried.status, 200);
@@ -612,14 +896,83 @@ test('generates and saves recording scripts through the Recording script routes'
 
   const longRun = {
     runId: '37c4a0e9-d782-46e9-92d4-6784a4bdec14',
-    input: { ...request, totalCharacters: 70_000, agentGender: 'female' },
+    input: { ...request, totalCharacters: 200_000, agentGender: 'female' },
   };
+  const beforeZeroBatch = specs.length;
+  const numberBatch = await post('batch', {
+    ...longRun, runId: '37c4a0e9-d782-46e9-92d4-6784a4bdec21',
+    input: { ...longRun.input, prompt: 'Zero-heavy batch first.' },
+  });
+  assert.equal(numberBatch.status, 200, await numberBatch.clone().text());
+  assert.equal((await numberBatch.json()).batches, 1);
+  assert.equal(specs.length, beforeZeroBatch + 2);
+  assert.match(specs.at(-1)?.previousAttemptProblem ?? '', /more than 4 consecutive zeros/);
+  const audioRun = {
+    runId: '37c4a0e9-d782-46e9-92d4-6784a4bdec19',
+    input: { ...request, prompt: 'Buffered audio batch test.', totalCharacters: 150_000, totalAudioHours: 0.01, recordedRole: 'Customer', agentGender: 'female' },
+  };
+  assert.equal(usesRecordingBatches(recordingGenerateSchema.parse(audioRun.input)), true);
+  assert.equal(recordingGenerateSchema.safeParse({ ...audioRun.input, totalAudioHours: 0 }).success, false);
+  assert.equal(recordingBatchRequestSchema.safeParse({ ...audioRun, input: {
+    ...audioRun.input, totalAudioHours: undefined, totalCharacters: undefined,
+  } }).success, false);
+  let firstEnglishBatchMs = 0;
+  for (const locale of ['en-US', 'ja-JP']) {
+    const run = { ...audioRun, input: { ...audioRun.input, locale } };
+    const audioFirst = await post('batch', run);
+    assert.equal(audioFirst.status, 200, await audioFirst.clone().text());
+    const firstProgress = await audioFirst.json();
+    assert.equal(firstProgress.done, false);
+    if (locale === 'en-US') firstEnglishBatchMs = firstProgress.estimatedAudioMs;
+    assert.equal(specs.at(-1)?.estimatedAgentAudioSeconds, 20);
+    const audioSecond = await post('batch', run);
+    assert.equal(audioSecond.status, 200, await audioSecond.clone().text());
+    const audioResult = await audioSecond.json();
+    assert.equal(audioResult.done, true);
+    assert.equal(audioResult.script.locale, locale);
+    assert.equal(audioResult.estimatedAudioMs, recordingAgentAudioMs(audioResult.script.rows, locale));
+    assert.ok(audioResult.estimatedAudioMs >= 39_600);
+    assert.ok(audioResult.characters < run.input.totalCharacters);
+    for (const domain of run.input.domains) {
+      assert.ok(recordingAgentAudioMs(audioResult.script.rows.filter((row: RecordingScript['rows'][number]) => row.scenario.startsWith(`${domain} — `)), locale) >= 19_800);
+    }
+    const calls = specs.length;
+    assert.deepEqual(await (await post('batch', run)).json(), audioResult);
+    assert.equal(specs.length, calls);
+  }
+  const bufferRun = {
+    runId: '37c4a0e9-d782-46e9-92d4-6784a4bdec20',
+    input: { ...audioRun.input, domains: [audioRun.input.domains[0]], totalAudioHours: firstEnglishBatchMs / RECORDING_MS_PER_HOUR / 1.05 },
+  };
+  const bufferFirst = await post('batch', bufferRun);
+  assert.equal(bufferFirst.status, 200, await bufferFirst.clone().text());
+  const bufferProgress = await bufferFirst.json();
+  assert.ok(bufferProgress.estimatedAudioMs >= bufferRun.input.totalAudioHours * RECORDING_MS_PER_HOUR);
+  assert.ok(bufferProgress.estimatedAudioMs < recordingBufferedAudioTargetMs(bufferRun.input.totalAudioHours));
+  assert.equal(bufferProgress.done, false);
+  const bufferSecond = await post('batch', bufferRun);
+  assert.equal(bufferSecond.status, 200, await bufferSecond.clone().text());
+  const bufferDone = await bufferSecond.json();
+  assert.equal(bufferDone.done, true);
+  assert.ok(bufferDone.estimatedAudioMs >= recordingBufferedAudioTargetMs(bufferRun.input.totalAudioHours));
+  const overCap = { ...longRun, input: { ...longRun.input, totalCharacters: 200_001 } };
+  assert.equal(recordingGenerateSchema.safeParse(longRun.input).success, true);
+  assert.equal(recordingGenerateSchema.safeParse(overCap.input).success, false);
+  assert.equal(recordingBatchRequestSchema.safeParse(overCap).success, false);
   let step = await post('batch', longRun);
-  assert.equal(step.status, 200);
+  assert.equal(step.status, 200, await step.clone().text());
   const firstBatch = await step.json();
   assert.equal(firstBatch.batches, 1);
   assert.equal(firstBatch.done, false);
   assert.ok(firstBatch.characters > 0);
+  assert.ok(firstBatch.estimatedAudioMs > 0);
+  const batchHistory = await (await fetch(historyUrl)).json() as { id: string; kind: string; status: string }[];
+  const savedBatch = batchHistory.find(item => item.kind === 'recording-batch' && item.status === 'completed');
+  assert.ok(savedBatch);
+  const batchDetail = await (await fetch(`${historyUrl}/${savedBatch.id}`)).json();
+  assert.equal(batchDetail.input.runId, longRun.runId);
+  assert.ok(batchDetail.output.addedRows.length > 0);
+  assert.deepEqual(batchDetail.output.result, firstBatch);
   step = await post('batch', { ...longRun, paired: true });
   assert.equal(step.status, 504);
   assert.match((await step.json()).error, /timed out/);
@@ -629,43 +982,99 @@ test('generates and saves recording scripts through the Recording script routes'
   });
   assert.equal(throttled.status, 429);
   assert.equal(throttled.headers.get('Retry-After'), '9');
-  for (const [prompt, status, message] of [
-    ['Azure server error test.', 502, /Azure OpenAI returned HTTP 500/],
-    ['Invalid batch draft test.', 422, /did not match the required rows format/],
-    ['Filtered batch test.', 400, /declined this request/],
+  const routineRun = {
+    ...longRun, paired: true, runId: '37c4a0e9-d782-46e9-92d4-6784a4bdec18',
+    input: { ...longRun.input, domains: ['Spa'], prompt: 'Recover batch test.' },
+  };
+  const firstRoutine = await post('batch', routineRun);
+  assert.equal(firstRoutine.status, 200, await firstRoutine.clone().text());
+  assert.equal((await firstRoutine.json()).batches, 1);
+  const beforeRecovery = specs.length;
+  const resumedRoutine = await post('batch', routineRun);
+  assert.equal(resumedRoutine.status, 200, await resumedRoutine.clone().text());
+  assert.equal((await resumedRoutine.json()).batches, 2);
+  assert.equal(specs.length, beforeRecovery + 2);
+  const [filtered, alternate] = specs.slice(beforeRecovery);
+  assert.equal(filtered.batchNumber, 2);
+  assert.ok(filtered.scenarioFocus && filtered.previousScenarios?.length && filtered.previousAgentReplies?.length);
+  assert.match(alternate.contentBrief, /ordinary, low-stakes requests/);
+  const { previousScenarios: _priorScenarios, scenarioFocus: _pairedFocus, previousAgentReplies: _priorReplies, ...remaining } = filtered;
+  assert.deepEqual(alternate, { ...remaining, contentBrief: alternate.contentBrief });
+  const logFile = path.join(appOptions.dataDir, 'recording-diagnostics.jsonl');
+  const readLog = async () => (await readFile(logFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  const recovery = (await readLog()).filter(entry => entry.runId === routineRun.runId);
+  assert.equal(recovery.length, 1);
+  assert.equal(recovery[0].event, 'content-filter-fallback');
+  assert.equal(recovery[0].batch, 2);
+  assert.equal(recovery[0].domain, 'Spa');
+
+  const diagnosticIds = [];
+  blockRoutine = true;
+  for (const [prompt, status, message, reason, azureStatus, attempt] of [
+    ['Azure server error test.', 502, /Azure OpenAI returned HTTP 500/, 'provider-http-500', 500, 1],
+    ['Invalid batch draft test.', 422, /did not match the required rows format/, 'draft-schema', 200, 2],
+    ['Zero-heavy batch always.', 422, /more than 4 consecutive zeros/, 'spoken-number-readability', 200, 2],
+    ['Filtered batch test.', 400, /filtered both/, 'content-filter', 200, 2],
+    ['Refused batch test.', 400, /declined this request/, 'model-refusal', 200, 1],
+    ['Blocked batch test.', 400, /filtered both/, 'content-filter', 200, 2],
   ] as const) {
+    const runId = '37c4a0e9-d782-46e9-92d4-6784a4bdec17';
     const response = await post('batch', {
-      ...longRun, runId: '37c4a0e9-d782-46e9-92d4-6784a4bdec17', input: { ...longRun.input, prompt },
+      ...longRun, runId, input: { ...longRun.input, prompt },
     });
     assert.equal(response.status, status);
     assert.match((await response.json()).error, message);
     if (status === 502) assert.equal(response.headers.get('Retry-After'), '12');
+    const id = response.headers.get('X-Recording-Request-Id');
+    assert.ok(id);
+    diagnosticIds.push(id);
+    const raw = await readFile(path.join(appOptions.dataDir, 'recording-diagnostics.jsonl'), 'utf8');
+    assert.doesNotMatch(raw, /Private |test-key|batch test\./);
+    const entry = JSON.parse(raw.trim().split('\n').at(-1)!);
+    const { timestamp, pid, ...logged } = entry;
+    assert.ok(Number.isFinite(Date.parse(timestamp)));
+    assert.equal(pid, process.pid);
+    assert.deepEqual(logged, {
+      event: 'generation-failed', requestId: id, runId, reason, stage: status === 422 ? 'validation' : 'provider',
+      locale: longRun.input.locale, agentGender: longRun.input.agentGender, batch: 1, domain: specs.at(-1)?.domains[0], attempt,
+      ...(reason === 'content-filter' ? { fallback: true } : {}),
+      provider: { api: 'chat', azureStatus, ...(reason === 'content-filter'
+        ? { azureRequestId: '01234567-89ab-cdef-0123-456789abcdef' } : {}) },
+    });
+    const entries = (await readLog()).filter(item => item.requestId === id);
+    assert.deepEqual(entries.map(item => item.event), reason === 'content-filter'
+      ? ['content-filter-fallback', 'generation-failed'] : ['generation-failed']);
   }
+  blockRoutine = false;
+  assert.equal(new Set(diagnosticIds).size, diagnosticIds.length);
   const restarted = await createApp(appOptions);
   restarted.app.use(restarted.errors);
   server.off('request', app);
   server.on('request', restarted.app);
-  step = await post('batch', { ...longRun, input: { ...longRun.input, totalCharacters: 71_000 } });
+  assert.equal((await (await fetch(`${historyUrl}/${savedBatch.id}`)).json()).input.runId, longRun.runId);
+  step = await post('batch', { ...longRun, input: { ...longRun.input, totalCharacters: 199_999 } });
   assert.equal(step.status, 400);
   assert.match((await step.json()).error, /different settings/);
   let progress = firstBatch;
-  for (let attempt = 0; attempt < 50 && !progress.done; attempt++) {
+  for (let attempt = 0; attempt < 150 && !progress.done; attempt++) {
     step = await post('batch', longRun);
-    assert.equal(step.status, 200);
+    assert.equal(step.status, 200, `After batch ${progress.batches}: ${await step.clone().text()}`);
     const next = await step.json();
     assert.equal(next.batches, progress.batches + 1);
     assert.ok(next.characters > progress.characters);
     progress = next;
   }
   assert.equal(progress.done, true);
-  assert.ok(progress.characters >= 70_000);
+  assert.ok(progress.characters >= 200_000);
   const merged: RecordingScript = progress.script;
+  assert.equal(progress.estimatedAudioMs, recordingAgentAudioMs(merged.rows, merged.locale));
+  assert.ok(merged.rows.every(row => !('callCategory' in row)));
   const agentRows = merged.rows.filter(row => row.role === 'Agent');
   const expectedDigitalCount = Math.ceil(progress.batches * 4 / 20);
   assert.equal(agentRows.filter(row => row.content.includes('help@cedar-returns.com')).length, expectedDigitalCount);
   assert.equal(agentRows.filter(row => row.content.includes('cedar-returns.com/returns')).length, expectedDigitalCount);
   for (const domain of longRun.input.domains) {
-    assert.ok(recordingCharacterCount(agentRows.filter(row => row.scenario.startsWith(`${domain} — `))) >= 35_000);
+    assert.ok(recordingCharacterCount(agentRows.filter(row => row.scenario.startsWith(`${domain} — `))) >= 100_000);
   }
   assert.equal(specs.filter(spec => spec.batchNumber === 1 && spec.contentBrief === longRun.input.prompt).length, 1);
   const agentStarts = agentRows.filter(row => row.turn === 1);
@@ -676,8 +1085,9 @@ test('generates and saves recording scripts through the Recording script routes'
   const calls = specs.length;
   assert.deepEqual(await (await post('batch', longRun)).json(), progress);
   assert.equal(specs.length, calls);
+  const orderedRows = orderRecordingRowsByDomain(merged.rows);
   const longExport = await post('save', {
-    ...save, name: 'Long run', scripts: assignRecordingIds([merged], DEFAULT_RECORDING_ID_START, 'Agent'),
+    ...save, name: 'Long run', scripts: assignRecordingIds([{ ...merged, rows: orderedRows }], DEFAULT_RECORDING_ID_START, 'Agent'),
   });
   assert.equal(longExport.status, 200);
   const [longFile] = await longExport.json();
@@ -687,10 +1097,13 @@ test('generates and saves recording scripts through the Recording script routes'
   const longSheet = longWorkbook.getWorksheet('Recording script');
   assert.ok(longSheet);
   assert.equal(longSheet.rowCount, merged.rows.length + 1);
-  assert.equal(longSheet.getCell('A2').value, '4010000001');
-  assert.equal(longSheet.getCell(`A${longSheet.rowCount}`).value, `${4_010_000_000 + agentRows.length}`);
+  const exportedIds = longSheet.getColumn(1).values.slice(2).filter(Boolean);
+  assert.equal(exportedIds[0], '4010000001');
+  assert.equal(exportedIds.at(-1), `${4_010_000_000 + agentRows.length}`);
+  assert.deepEqual(longSheet.getColumn(2).values.slice(2), orderedRows.map(row => row.scenario));
+  assert.deepEqual(longSheet.getColumn(3).values.slice(2), orderedRows.map(row => row.turn));
   assert.equal(longSheet.getColumn(5).values.slice(2).reduce<number>((sum, value, index) =>
-    sum + (merged.rows[index].role === 'Agent' ? Array.from(String(value)).length : 0), 0), progress.characters);
+    sum + (orderedRows[index].role === 'Agent' ? Array.from(String(value)).length : 0), 0), progress.characters);
 
   const parallelRun = {
     runId: '37c4a0e9-d782-46e9-92d4-6784a4bdec15',
@@ -857,15 +1270,21 @@ test('shows live Recording script progress from finished scripts and saved batch
     renderToStaticMarkup(createElement(RecordingGenerationProgress, props));
   assert.match(render({ completed: 0, total: 24 }), /aria-valuenow="0"/);
   const partial = render({ completed: 0, total: 24, batches: {
-    'en-us:female': { label: 'English', characters: 35_000, target: 70_000, batches: 20 },
-    'ja-jp:female': { label: 'Japanese', characters: 35_000, target: 70_000, batches: 18 },
+    'en-us:female': { label: 'English', characters: 35_000, target: 70_000, estimatedAudioMs: 900_000, batches: 20 },
+    'ja-jp:female': { label: 'Japanese', characters: 35_000, target: 70_000, estimatedAudioMs: 1_800_000, batches: 18 },
   } });
   assert.match(partial, /<strong>4\.1%<\/strong>/);
   assert.match(partial, /aria-valuenow="4\.1"/);
   assert.match(partial, /20 batches saved/);
   assert.match(partial, /18 batches saved/);
+  assert.match(partial, /35,000 \/ 70,000 Agent characters · 0\.25 estimated Agent audio hours/);
+  const audioOnly = render({ completed: 0, total: 1, batches: {
+    'ja-jp:female': { label: 'Japanese', characters: 35_000, estimatedAudioMs: 1_980_000, audioTargetMs: 3_960_000, batches: 18 },
+  } });
+  assert.match(audioOnly, /35,000 Agent characters · 0\.55 \/ 1\.1 estimated Agent audio hours/);
+  assert.match(audioOnly, /aria-valuenow="50"/);
   assert.match(render({ completed: 1, total: 2, batches: {
-    'en-us:female': { label: 'English', characters: 70_001, target: 70_000, batches: 40 },
+    'en-us:female': { label: 'English', characters: 70_001, target: 70_000, estimatedAudioMs: 1_800_000, batches: 40 },
   } }), /aria-valuenow="99\.9"/);
   assert.match(render({ completed: 1, total: 2 }), /aria-valuenow="50"/);
   assert.match(render({ completed: 2, total: 2 }), /aria-valuenow="100"/);
@@ -874,9 +1293,9 @@ test('shows live Recording script progress from finished scripts and saved batch
 test('lists in-progress workbooks by saved Agent characters, highest first', () => {
   const html = renderToStaticMarkup(createElement(RecordingGenerationProgress, {
     completed: 4, total: 24, batches: {
-      'fr-fr:male': { label: 'French (France) Male', characters: 61_243, target: 80_000, batches: 34 },
-      'en-us:male': { label: 'English (US) Male', characters: 20_427, target: 80_000, batches: 11 },
-      'ko-kr:female': { label: 'Korean (Korea) Female', characters: 69_348, target: 80_000, batches: 39 },
+      'fr-fr:male': { label: 'French (France) Male', characters: 61_243, target: 80_000, estimatedAudioMs: 1_800_000, batches: 34 },
+      'en-us:male': { label: 'English (US) Male', characters: 20_427, target: 80_000, estimatedAudioMs: 1_800_000, batches: 11 },
+      'ko-kr:female': { label: 'Korean (Korea) Female', characters: 69_348, target: 80_000, estimatedAudioMs: 1_800_000, batches: 39 },
     },
   }));
   assert.deepEqual([...html.matchAll(/<p class="muted" role="status">([^:]+):/g)].map(([, label]) => label),
@@ -908,10 +1327,19 @@ test('renders the Recording script workspace with the default brief and column g
   const controlsEnd = html.indexOf('</div><label>Domains<input', controlsStart);
   assert.ok(controlsEnd > controlsStart);
   assert.doesNotMatch(html.slice(controlsStart, controlsEnd), />Domains<input/);
-  assert.match(html.slice(controlsStart), /<\/div><label>Domains<input[^>]*>[^]*?<\/label><label>Content brief<textarea/);
-  assert.match(html, /Domains<input[^>]*value="Online Shopping, Food Delivery, Travel, Hospitality, Telecom, Banking, Financial Services, Insurance, Restaurant, Tour, Medical, Spa"/);
+  assert.match(html.slice(controlsStart), /<\/div><label>Domains<input[^>]*>[^]*?<\/label><details class="recording-domain-ids"><summary>Edit domains and IDs<\/summary>[^]*?<\/details><label>Content brief<textarea/i);
+  assert.doesNotMatch(html, /<label>Domains<input[^>]*readonly/i);
+  assert.match(html, /aria-label="Banking domain ID"[^>]*value="4001"/);
+  assert.match(html, /class="recording-domain-grid"/);
+  assert.match(html, /aria-label="Telecom starting Topic ID"[^>]*value="0001"/);
+  assert.match(html, /Domains<input[^>]*value="Banking, Financial Services, Food Delivery, Hospitality, Insurance, Medical, Online Shopping, Restaurant, Spa, Telecom, Tour, Travel"/);
   assert.match(html, /Agent characters per locale/);
+  assert.match(html, /Domain \+ topic \(Agent\)/);
+  assert.match(html, /4001000101 = Banking, topic 0001, Agent line 01/);
+  assert.match(html, /Agent characters per locale \(optional\)<input[^>]*max="200000"/);
+  assert.match(html, /Estimated Agent audio hours \(optional\)<input[^>]*max="24"/);
   assert.match(html, /Customer replies do not count/);
+  assert.match(html, /Overrides the character target and adds a 10% buffer/);
   assert.match(html, /Make warmth, patience, and professionalism audible in the Agent/);
   assert.match(html, /warm local greeting, their fictional name, and a question asking how they can help/);
   assert.match(html, /In at least 70% of calls/);
@@ -933,9 +1361,10 @@ test('restores a saved Recording script form snapshot instead of an unsaved draf
   const storage = new Map([
     ['voices-playground.recording-script-brief.v1', 'Unsaved brief'],
     ['voices-playground.recording-script-defaults.v1', JSON.stringify({
-      prompt: 'Saved brief', domainsText: 'Travel; Telecom', totalCharactersText: '70000',
+      prompt: 'Saved brief', domainsText: 'Travel; Telecom', totalCharactersText: '70000', totalAudioHoursText: '1.5',
       agentGenders: ['female', 'male'], recordedRole: '', idStart: '0003', fileName: 'Saved_script',
       localeSearch: 'Cantonese', selection: ['zh-HK', 'vi-VN'], directory: '',
+      domainIds: [['travel', { code: '0123', firstTopic: '000905' }], ['telecom', '4010']],
     })],
   ]);
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
@@ -949,8 +1378,13 @@ test('restores a saved Recording script form snapshot instead of an unsaved draf
   const html = renderRecordingScript();
   assert.match(html, />Saved brief<\/textarea>/);
   assert.doesNotMatch(html, /Unsaved brief/);
-  assert.match(html, /value="Travel; Telecom"/);
+  assert.match(html, /value="Travel, Telecom"/);
+  assert.match(html, /aria-label="Travel domain ID"[^>]*value="0123"/);
+  assert.match(html, /aria-label="Travel starting Topic ID"[^>]*maxLength="6"[^>]*value="000905"/i);
+  assert.match(html, /aria-label="Telecom domain ID"[^>]*value="4010"/);
+  assert.match(html, /aria-label="Telecom starting Topic ID"[^>]*value="0001"/);
   assert.match(html, /value="70000"/);
+  assert.match(html, /Estimated Agent audio hours \(optional\)<input[^>]*value="1.5"/);
   assert.match(html, /value="0003"/);
   assert.match(html, /Recorded role<input[^>]*value=""/);
   assert.match(html, /checked=""\/>Female/);

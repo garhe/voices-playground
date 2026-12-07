@@ -24,6 +24,12 @@ export type ScriptTagRequest = z.input<typeof scriptTagRequestSchema>;
 export type ScriptTagSource = z.infer<typeof scriptTagSourceSchema>;
 export type ScriptTagResult = { source: string; name: string; path?: string; text?: string; error?: string };
 export type ScriptTagInspection = { source: string; tagged?: boolean; error?: string };
+export type ScriptTagFileDetail = {
+  source: string;
+  path?: string;
+  error?: string;
+  changes: { line: number; original: string; revised: string }[];
+};
 
 export function scriptHasExpressionTags(text: string, lists: ExpressionTagLists = DEFAULT_EXPRESSION_TAG_LISTS): boolean {
   const known = new Set([

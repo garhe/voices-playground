@@ -1,13 +1,54 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { GeneratedScript, ScriptGenerationRequest, ScriptGenerationRun, ScriptLocaleOption } from '../shared/scriptGeneration.js';
+import {
+  MAX_SCRIPT_FILE_UTTERANCES, SCRIPT_MS_PER_HOUR, scriptAudioMs,
+  type GeneratedScript, type ScriptAudioProgress, type ScriptGenerationRequest, type ScriptGenerationRun, type ScriptLocaleOption,
+} from '../shared/scriptGeneration.js';
 
 const retryable = (result: ScriptGenerationRun['results'][number]) => 'error' in result && result.retryAfterMs !== undefined;
 const localeOf = (result: ScriptGenerationRun['results'][number]) => 'script' in result ? result.script.locale : result.locale;
 const initialBackoff = 1000;
 const maxRegenerationRetryDelay = 2000;
 const nextBackoff = (backoff: number) => Math.min(backoff * 2, 30_000);
-type GenerateLocale = (locale: ScriptLocaleOption, signal: AbortSignal, previousError?: string, previousScript?: GeneratedScript) => Promise<GeneratedScript>;
+type AudioOptions = {
+  progress?: ScriptAudioProgress;
+  onProgress?: (progress: ScriptAudioProgress) => void;
+  shouldPause?: () => boolean;
+};
+type GenerateLocale = (locale: ScriptLocaleOption, signal: AbortSignal, previousError?: string, previousScript?: GeneratedScript,
+  audio?: AudioOptions) => Promise<GeneratedScript>;
+class ScriptGenerationPaused extends Error {}
+
+export async function generateScriptAudioTarget(
+  input: ScriptGenerationRequest, locale: string, signal: AbortSignal,
+  generate: (previousScript?: GeneratedScript) => Promise<GeneratedScript>,
+  previousScript?: GeneratedScript, options: AudioOptions = {},
+): Promise<GeneratedScript> {
+  if (input.totalAudioHours === undefined) return generate(previousScript);
+  const target = Math.ceil(input.totalAudioHours * SCRIPT_MS_PER_HOUR);
+  let progress = options.progress ?? { script: { locale, utterances: [] }, estimatedAudioMs: 0, batches: 0 };
+  while (progress.estimatedAudioMs < target) {
+    signal.throwIfAborted();
+    if (options.shouldPause?.()) throw new ScriptGenerationPaused();
+    if (progress.script.utterances.length + input.utteranceCount > MAX_SCRIPT_FILE_UTTERANCES)
+      throw new Error(`The ${MAX_SCRIPT_FILE_UTTERANCES}-utterance safety limit was reached before the audio-hours target. Lower the target or request longer utterances. Completed batches remain in the preview.`);
+    const previous = progress.script.utterances.length ? progress.script : previousScript;
+    const batch = await generate(previous ? { ...previous, utterances: previous.utterances.slice(-input.utteranceCount) } : undefined);
+    signal.throwIfAborted();
+    const duration = scriptAudioMs(batch);
+    if (duration <= 0) throw new Error('The generated batch has no estimable spoken duration. Review the content brief.');
+    const earlier = new Set(progress.script.utterances.map(({ text }) => text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()));
+    if (batch.utterances.some(({ text }) => earlier.has(text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim())))
+      throw new Error('The new batch repeated earlier utterances. Completed batches remain in the preview; revise the brief or regenerate.');
+    progress = {
+      script: { locale, utterances: [...progress.script.utterances, ...batch.utterances] },
+      estimatedAudioMs: progress.estimatedAudioMs + duration,
+      batches: progress.batches + 1,
+    };
+    options.onProgress?.(progress);
+  }
+  return progress.script;
+}
 export const batchIsActive = (state: ScriptGenerationRun['state']) =>
   state === 'running' || state === 'pausing' || state === 'stopping' || state === 'cancelling';
 
@@ -65,8 +106,9 @@ export class ScriptGenerationRuns {
 
   canRegenerate(run: ScriptGenerationRun, locale: string) {
     if (this.regeneration || (batchIsActive(run.state) && run.state !== 'running')) return false;
+    if (run.activeLocales.includes(locale)) return false;
     const result = run.results.find(item => localeOf(item) === locale);
-    return !!result && !(run.state === 'running' && retryable(result));
+    return result ? !(run.state === 'running' && retryable(result)) : !!run.progress?.[locale];
   }
 
   private record(run: ScriptGenerationRun, result: ScriptGenerationRun['results'][number]) {
@@ -105,9 +147,14 @@ export class ScriptGenerationRuns {
       await Promise.all(group.map(async locale => {
         try {
           const previous = byLocale.get(locale.value.toLowerCase());
-          const script = await generate(locale, signal, previous && 'error' in previous ? previous.error : undefined);
+          const script = await generate(locale, signal, previous && 'error' in previous ? previous.error : undefined, undefined, {
+            progress: run.progress?.[locale.value],
+            onProgress: progress => { (run.progress ??= {})[locale.value] = progress; },
+            shouldPause: () => run.state === 'pausing',
+          });
           if (!signal.aborted) this.record(run, { script });
         } catch (error) {
+          if (error instanceof ScriptGenerationPaused) return;
           if (signal.aborted) return;
           const retryAfterMs = this.retryDelay(error);
           this.record(run, { locale: locale.value, error: this.redact(error), ...(retryAfterMs === undefined ? {} : { retryAfterMs }) });
@@ -117,6 +164,7 @@ export class ScriptGenerationRuns {
         if (signal.aborted) return;
       }));
     }
+    signal.throwIfAborted();
     const retries = run.results.flatMap(result => 'error' in result && result.retryAfterMs !== undefined ? [result.retryAfterMs] : []);
     if (run.results.length === run.input.locales.length && !retries.length) run.state = 'completed';
     else if (run.state === 'pausing') run.state = 'paused';
@@ -146,6 +194,9 @@ export class ScriptGenerationRuns {
         });
         controller.signal.throwIfAborted();
         this.record(run, { script });
+        if (run.input.totalAudioHours !== undefined) (run.progress ??= {})[locale] = {
+          script, estimatedAudioMs: scriptAudioMs(script), batches: Math.ceil(script.utterances.length / run.input.utteranceCount),
+        };
         run.regeneration = { locale, state: 'done', message: 'Preview regenerated.' };
       } catch (error) {
         run.regeneration = controller.signal.aborted
@@ -166,11 +217,14 @@ export class ScriptGenerationRuns {
   ): Promise<GeneratedScript> {
     let backoff = initialBackoff;
     let previousError: string | undefined;
+    let progress: ScriptAudioProgress | undefined;
     for (;;) {
       signal.throwIfAborted();
       update('Regenerating…');
       try {
-        const script = await generate(locale, signal, previousError, previousScript);
+        const script = await generate(locale, signal, previousError, previousScript, {
+          progress, onProgress: next => { progress = next; },
+        });
         signal.throwIfAborted();
         return script;
       } catch (error) {

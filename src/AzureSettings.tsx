@@ -1,6 +1,8 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { foundryResponsesEndpointSchema, scriptSettingsSchema, type ScriptDeploymentSettings } from '../shared/scriptGeneration';
+import { speechRegionGroup, speechRegionGroups } from '../shared/speechRegions';
 import type { StudioSpeechStatus, StudioVoice } from '../shared/studio';
+import { sortStudioVoices, studioLocaleLabel, studioVoiceMatches, studioVoiceModel } from '../shared/studioVoices';
 
 export type AppRequest = <T>(url: string, body?: unknown, method?: string, signal?: AbortSignal) => Promise<T>;
 export type AzureSettingsTarget = 'azure-openai' | 'azure-realtime' | 'azure-text' | 'azure-speech';
@@ -41,19 +43,27 @@ export function SpeechConnectionSettings({ request, status, busy, onAction, onSa
   onSaved: (status: StudioSpeechStatus) => void;
 }) {
   const [region, setRegion] = useState(status.region);
+  const [customRegion, setCustomRegion] = useState(!!status.region && !speechRegionGroup(status.region));
   const [endpoint, setEndpoint] = useState(status.endpoint);
   const [key, setKey] = useState('');
   const [message, setMessage] = useState('');
+  const [catalog, setCatalog] = useState<StudioVoice[]>();
   const [confirmRemove, setConfirmRemove] = useState(false);
-  const unsaved = region.trim() !== status.region || endpoint.trim() !== status.endpoint || !!key.trim();
+  const draft = { region: region.trim(), endpoint: endpoint.trim(), apiKey: key.trim() };
+  const canConnect = !!draft.region && (!!draft.apiKey ||
+    (status.configured && draft.region === status.region && draft.endpoint === status.endpoint));
+  const resourceDomain = (speechRegionGroup(draft.region) ?? speechRegionGroups[0]).resourceDomain;
+
+  function clearResult() {
+    setMessage(''); setCatalog(undefined);
+  }
 
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setMessage('');
+    if (!canConnect) return;
     void onAction('Saving Azure Speech connection', async () => {
-      const value = await request<StudioSpeechStatus>('/api/studio/connection', {
-        region: region.trim(), endpoint: endpoint.trim(), apiKey: key.trim(),
-      }, 'PUT');
+      setMessage('');
+      const value = await request<StudioSpeechStatus>('/api/studio/connection', draft, 'PUT');
       setRegion(value.region); setEndpoint(value.endpoint); setKey(''); setConfirmRemove(false);
       onSaved(value); setMessage('Azure Speech connection saved.');
     });
@@ -62,18 +72,38 @@ export function SpeechConnectionSettings({ request, status, busy, onAction, onSa
   return <form onSubmit={save}>
     <p className="hint">Azure Voices Studio uses Speech for synthesis. Script Generation uses the same Speech connection for its locale list. Speech and Azure OpenAI use different credentials; saved keys are encrypted for your Windows account.</p>
     <div className="field-row">
-      <label>Speech region<input value={region} required disabled={busy} placeholder="eastus" onChange={event => { setRegion(event.target.value); setMessage(''); }} /></label>
-      <label>Custom resource endpoint (optional)<input type="url" value={endpoint} disabled={busy} placeholder="https://your-resource.cognitiveservices.azure.com" onChange={event => { setEndpoint(event.target.value); setMessage(''); }} /></label>
-      <label>Speech key<input type="password" value={key} disabled={busy} autoComplete="new-password" placeholder={status.configured ? 'Leave blank to keep current key' : 'Key 1 or 2'} onChange={event => { setKey(event.target.value); setMessage(''); }} /></label>
+      <label>Speech region<select value={customRegion ? 'other' : region} required disabled={busy} onChange={event => {
+        const selected = event.target.value;
+        const useCustom = selected === 'other';
+        const next = useCustom ? '' : selected;
+        setCustomRegion(useCustom);
+        setRegion(next);
+        setEndpoint(next === status.region ? status.endpoint : '');
+        setKey('');
+        clearResult();
+      }}>
+        <option value="" disabled>Select a region</option>
+        {speechRegionGroups.map(group => <optgroup key={group.cloud} label={group.cloud}>
+          {group.regions.map(([id, name]) => <option key={id} value={id}>{name} ({id})</option>)}
+        </optgroup>)}
+        <option value="other">Other (enter region code)</option>
+      </select></label>
+      {customRegion && <label>Speech region code<input value={region} required disabled={busy} placeholder="eastus" onChange={event => { setRegion(event.target.value); clearResult(); }} /></label>}
+      <label>Custom resource endpoint (optional)<input type="url" value={endpoint} disabled={busy} placeholder={`https://your-resource.${resourceDomain}`} onChange={event => { setEndpoint(event.target.value); clearResult(); }} /></label>
+      <label>Speech key<input type="password" value={key} disabled={busy} autoComplete="new-password"
+        placeholder={status.configured && draft.region === status.region && draft.endpoint === status.endpoint ? 'Leave blank to keep current key' : 'Key 1 or 2'}
+        onChange={event => { setKey(event.target.value); clearResult(); }} /></label>
     </div>
+    <p className="hint">Use a Speech key for the selected region and resource. Testing shows the voices Azure returns without saving the connection or synthesizing audio.</p>
     <div className="button-row">
-      <button className="secondary" type="submit" disabled={busy || !region.trim() || (!status.configured && !key.trim())}>Save Speech connection</button>
-      <button className="secondary" type="button" disabled={busy || !status.configured || unsaved} onClick={() => {
-        setMessage('');
+      <button className="secondary" type="submit" disabled={busy || !canConnect}>Save Speech connection</button>
+      <button className="secondary" type="button" disabled={busy || !canConnect} onClick={event => {
+        if (!event.currentTarget.form?.reportValidity()) return;
+        clearResult();
         void onAction('Testing Azure Speech connection', async () => {
-          const voices = await request<StudioVoice[]>('/api/studio/voices?refresh=1');
-          onSaved({ ...status });
-          setMessage(`Azure Speech connected. ${voices.length} voices returned; no audio was synthesized.`);
+          const voices = await request<StudioVoice[]>('/api/studio/voices/preview', draft, 'POST');
+          setCatalog(voices);
+          setMessage(`Azure Speech connected. ${voices.length.toLocaleString()} voices returned for ${draft.region}; no audio was synthesized.`);
         });
       }}>Test Speech connection</button>
       {status.source === 'saved' && !confirmRemove && <button className="text-button danger" type="button" disabled={busy} onClick={() => setConfirmRemove(true)}>Remove saved Speech connection</button>}
@@ -82,9 +112,10 @@ export function SpeechConnectionSettings({ request, status, busy, onAction, onSa
       <p className="hint">Remove the encrypted Speech key and saved settings? Environment settings will be used if present.</p>
       <div className="button-row">
         <button className="secondary danger" type="button" disabled={busy} onClick={() => {
-          setMessage('');
+          clearResult();
           void onAction('Removing Azure Speech connection', async () => {
             const value = await request<StudioSpeechStatus>('/api/studio/connection', undefined, 'DELETE');
+            setCustomRegion(!!value.region && !speechRegionGroup(value.region));
             setRegion(value.region); setEndpoint(value.endpoint); setKey(''); setConfirmRemove(false);
             onSaved(value); setMessage('Saved Azure Speech connection removed.');
           });
@@ -93,7 +124,33 @@ export function SpeechConnectionSettings({ request, status, busy, onAction, onSa
       </div>
     </div>}
     {message && <p className="connection-success" role="status">{message}</p>}
+    {catalog && <SpeechVoiceCatalog region={draft.region} voices={catalog} />}
   </form>;
+}
+
+function SpeechVoiceCatalog({ region, voices }: { region: string; voices: StudioVoice[] }) {
+  const [search, setSearch] = useState('');
+  const sorted = useMemo(() => sortStudioVoices(voices, { key: 'voice', direction: 'ascending' }), [voices]);
+  const visible = useMemo(() => sorted.filter(voice => studioVoiceMatches(voice, {
+    search, locales: [], gender: '', model: '', styles: 'any',
+  })), [sorted, search]);
+
+  return <section className="speech-voice-catalog">
+    <h3>Text-to-speech voices for {region}</h3>
+    {!voices.length ? <p className="hint">Azure returned no voices for this resource.</p> : <>
+      <label>Search voices<input type="search" value={search} placeholder="Name, locale, gender or model"
+        onChange={event => setSearch(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') event.preventDefault(); }} /></label>
+      <p className="hint" role="status">Showing {visible.length.toLocaleString()} of {voices.length.toLocaleString()} voices.</p>
+      {visible.length > 0 && <div className="table-scroll" tabIndex={0} role="region" aria-label="Regional voice catalog">
+        <table><thead><tr><th scope="col">Voice</th><th scope="col">Primary language</th><th scope="col">Gender</th><th scope="col">Model</th></tr></thead>
+          <tbody>{visible.map(voice => <tr key={voice.ShortName}>
+            <th scope="row">{voice.DisplayName}<small>{voice.ShortName}</small></th>
+            <td>{studioLocaleLabel(voice.Locale, voice.LocaleName)}</td><td>{voice.Gender}</td><td>{studioVoiceModel(voice)}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>}
+    </>}
+  </section>;
 }
 
 export function TextDeploymentSettings({ request, settings, busy, onAction, onSaved }: {

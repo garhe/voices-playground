@@ -18,21 +18,30 @@ export async function generateScriptPreview(
     headers: { 'Content-Type': 'application/json', Accept: SCRIPT_PROGRESS_CONTENT_TYPE },
     body: JSON.stringify(input),
   });
+  return readLocaleResults(response, input.locales, scriptLocaleResultSchema.parse,
+    scriptGenerationResultSchema.parse, resultLocale, results => {
+      const generated = results.filter(result => 'script' in result).length;
+      onProgress({ generated, failed: results.length - generated }, results);
+    }, 'Script generation');
+}
+
+export async function readLocaleResults<T>(
+  response: Response, locales: string[], parseResult: (value: unknown) => T, parseBatch: (value: unknown) => T[],
+  localeOf: (result: T) => string, onProgress: (results: T[]) => void, label: string,
+): Promise<T[]> {
   if (!response.ok) {
     const body = await response.json().catch(() => undefined);
-    throw new Error(typeof body?.error === 'string' ? body.error : `Script generation failed (HTTP ${response.status}).`);
+    throw new Error(typeof body?.error === 'string' ? body.error : `${label} failed (HTTP ${response.status}).`);
   }
-  const byLocale = new Map<string, ScriptGenerationResult[number]>();
-  const requested = new Set(input.locales.map(locale => locale.toLowerCase()));
-  let generated = 0;
-  const record = (result: ScriptGenerationResult[number]) => {
-    const locale = resultLocale(result).toLowerCase();
-    if (!requested.has(locale) || byLocale.has(locale)) throw new Error('The server returned an unexpected script locale.');
+  const byLocale = new Map<string, T>();
+  const requested = new Set(locales.map(locale => locale.toLowerCase()));
+  const record = (result: T) => {
+    const locale = localeOf(result).toLowerCase();
+    if (!requested.has(locale) || byLocale.has(locale)) throw new Error(`${label} returned an unexpected locale.`);
     byLocale.set(locale, result);
-    if ('script' in result) generated++;
   };
   if (response.headers.get('Content-Type')?.startsWith(SCRIPT_PROGRESS_CONTENT_TYPE)) {
-    if (!response.body) throw new Error('Script generation returned no progress stream.');
+    if (!response.body) throw new Error(`${label} returned no progress stream.`);
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
     let pending = '';
     try {
@@ -41,20 +50,20 @@ export async function generateScriptPreview(
         if (done) break;
         const lines = (pending + value).split('\n');
         pending = lines.pop() ?? '';
-        for (const line of lines) record(scriptLocaleResultSchema.parse(JSON.parse(line)));
-        if (lines.length) onProgress({ generated, failed: byLocale.size - generated }, [...byLocale.values()]);
+        for (const line of lines) record(parseResult(JSON.parse(line)));
+        if (lines.length) onProgress([...byLocale.values()]);
       }
-      if (pending) throw new Error('The script generation response ended in the middle of a result.');
+      if (pending) throw new Error(`${label} ended in the middle of a result.`);
     } finally {
       await reader.cancel();
     }
   } else {
     // Older servers return the full batch as JSON.
-    for (const result of scriptGenerationResultSchema.parse(await response.json())) record(result);
+    for (const result of parseBatch(await response.json())) record(result);
   }
-  return input.locales.map(locale => {
+  return locales.map(locale => {
     const result = byLocale.get(locale.toLowerCase());
-    if (!result) throw new Error('The script generation response ended before every locale reported a result.');
+    if (result === undefined) throw new Error(`${label} ended before every locale reported a result.`);
     return result;
   });
 }
