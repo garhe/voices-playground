@@ -15,6 +15,8 @@ import { decodeStudioText, parseStudioScript } from '../server/studioScripts.js'
 import { AzureVoicesStudio, exactStudioSsmlForAudios } from '../server/studio.js';
 import { Store } from '../server/store.js';
 import { AzureVoicesStudio as Studio } from '../src/AzureVoicesStudio.js';
+import { SpeechConnectionSettings } from '../src/AzureSettings.js';
+import { speechRegionGroups } from '../shared/speechRegions.js';
 import { studioExpressionMarkup, studioSsml } from '../shared/studioSsml.js';
 import type { StudioPlan, StudioRun, StudioScript, StudioVoice } from '../shared/studio.js';
 import { sortStudioVoices, studioLocaleOptions, studioVoiceLocales, studioVoiceMatches, studioVoiceModel, type StudioVoiceFilters } from '../shared/studioVoices.js';
@@ -33,6 +35,70 @@ function deferred<T>() {
   const promise = new Promise<T>(done => { resolve = done; });
   return { promise, resolve };
 }
+
+test('Speech settings list all documented TTS regions and preserve unlisted saved regions', () => {
+  const html = renderToStaticMarkup(createElement(SpeechConnectionSettings, {
+    status: { region: 'future-region', endpoint: '', configured: true, source: 'environment', defaultOutput: '' },
+    request: async () => { throw new Error('Unexpected request during render'); },
+    onAction: async () => {}, onSaved() {}, busy: false,
+  }));
+  assert.deepEqual(speechRegionGroups.map(group => group.regions.length), [33, 2, 3]);
+  const ids = speechRegionGroups.flatMap(group => group.regions.map(([id]) => id));
+  assert.equal(new Set(ids).size, 38);
+  for (const id of ids) assert.ok(html.includes(`<option value="${id}">`), id);
+  assert.match(html, /<option value="other" selected=""/);
+  assert.match(html, /value="future-region"/);
+});
+
+test('Speech voice previews return the entire regional list without altering the active connection', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'speech-preview-'));
+  const names = ['AZURE_SPEECH_REGION', 'AZURE_SPEECH_ENDPOINT', 'AZURE_SPEECH_KEY'] as const;
+  const previous = names.map(name => process.env[name]);
+  process.env.AZURE_SPEECH_REGION = 'eastus2';
+  process.env.AZURE_SPEECH_KEY = 'synthetic-active-key';
+  delete process.env.AZURE_SPEECH_ENDPOINT;
+  const all = Array.from({ length: 1_029 }, (_, index) => ({
+    ...standardVoice, ShortName: `fr-FR-Test${index}Neural`,
+  }));
+  const calls: [string, string | null][] = [];
+  const studio = new AzureVoicesStudio(new Store(root), async (input, init) => {
+    const url = String(input);
+    calls.push([url, new Headers(init?.headers).get('Ocp-Apim-Subscription-Key')]);
+    assert.equal(init?.redirect, 'error');
+    assert.equal(init?.method ?? 'GET', 'GET');
+    assert.ok(url.endsWith('/cognitiveservices/voices/list'));
+    return Response.json(url.includes('eastus2.') ? voices : all);
+  });
+  try {
+    assert.deepEqual(await studio.voices(), voices);
+    const initialStatus = studio.status();
+    await assert.rejects(studio.previewVoices({ region: 'usgovvirginia' }), /Enter a Speech key/);
+    await assert.rejects(studio.previewVoices({
+      region: 'chinanorth3', endpoint: 'https://resource.cognitiveservices.azure.com', apiKey: 'synthetic-china-key',
+    }), /cognitiveservices\.azure\.cn resource root/);
+    assert.deepEqual(await studio.previewVoices({ region: 'usgovvirginia', apiKey: 'synthetic-gov-key' }), all);
+    assert.deepEqual(await studio.previewVoices({ region: 'chinaeast2', apiKey: 'synthetic-china-key' }), all);
+    assert.deepEqual(await studio.previewVoices({
+      region: 'chinanorth3', endpoint: 'https://resource.cognitiveservices.azure.cn', apiKey: 'synthetic-china-key',
+    }), all);
+    assert.deepEqual(await studio.previewVoices({ region: 'eastus2' }), voices);
+    assert.deepEqual(studio.status(), initialStatus);
+    assert.deepEqual(await studio.voices(), voices);
+    assert.deepEqual(calls, [
+      ['https://eastus2.tts.speech.microsoft.com/cognitiveservices/voices/list', 'synthetic-active-key'],
+      ['https://usgovvirginia.tts.speech.azure.us/cognitiveservices/voices/list', 'synthetic-gov-key'],
+      ['https://chinaeast2.tts.speech.azure.cn/cognitiveservices/voices/list', 'synthetic-china-key'],
+      ['https://resource.cognitiveservices.azure.cn/tts/cognitiveservices/voices/list', 'synthetic-china-key'],
+      ['https://eastus2.tts.speech.microsoft.com/cognitiveservices/voices/list', 'synthetic-active-key'],
+    ]);
+  } finally {
+    names.forEach((name, index) => {
+      if (previous[index] === undefined) delete process.env[name];
+      else process.env[name] = previous[index];
+    });
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test('studio parses line formats and BOMs without silently speaking metadata', () => {
   const parsed = parseStudioScript('Greeting.txt', '---\r\nlocale: fr-FR\r\n---\r\nname\ttext\r\n// comment\r\none.wav\t"Bonjour ""ami"""\r\n\r\nPlain line\r\n\tempty name');

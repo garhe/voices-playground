@@ -4,7 +4,7 @@ import { MAX_SCRIPT_FILE_BYTES } from '../shared/scriptSources.js';
 
 const pathKey = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
 
-async function localStat(input: string) {
+export async function localStat(input: string) {
   const stat = await lstat(input);
   if (stat.isSymbolicLink() || pathKey(await realpath(input)) !== pathKey(path.resolve(input)))
     throw new Error('Links and junctions are not supported.');

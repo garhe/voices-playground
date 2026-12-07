@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { SpeechCheck } from '../shared/domain.js';
+import { speechRegionGroup, speechRegionGroups } from '../shared/speechRegions.js';
 import { wav } from './audio.js';
 
 export type SpeechCheckCredentials = { region: string; endpoint: string; key: string };
@@ -60,6 +61,9 @@ export async function speechCheck(
 ): Promise<SpeechCheck> {
   if (!/^[a-z0-9-]{2,40}$/.test(credentials.region) || !credentials.key)
     throw new Error('Configure an Azure Speech region and key for the additional check.');
+  const group = speechRegionGroup(credentials.region);
+  if (group && group !== speechRegionGroups[0])
+    throw new Error('The additional Speech check requires an Azure public region with fast transcription support.');
   const root = credentials.endpoint || `https://${credentials.region}.api.cognitive.microsoft.com`;
   const url = new URL(root);
   if (url.protocol !== 'https:' ||

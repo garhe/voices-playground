@@ -86,6 +86,7 @@ export function validateScope(profile: Profile, clips: StoredClip[]) {
 
 export async function createApp(options: {
   dataDir: string; endpoint?: string; key?: string; deployments?: string;
+  host?: string; publicUrl?: string; hostedMode?: boolean;
   clipConcurrency?: 1 | 2;
   saveRetryDelayMs?: number;
   scriptDeployment?: string; scriptFetch?: typeof fetch;
@@ -94,7 +95,12 @@ export async function createApp(options: {
 }) {
   const store = new Store(options.dataDir);
   await store.init();
-  const connection = new Connection(store, { endpoint: options.endpoint, key: options.key });
+  const hostedMode = options.hostedMode ?? false;
+  const publicUrl = options.publicUrl ? new URL(options.publicUrl) : undefined;
+  if (hostedMode && publicUrl && (publicUrl.protocol !== 'https:' || publicUrl.pathname !== '/' || publicUrl.search || publicUrl.hash || publicUrl.username || publicUrl.password)) {
+    throw new Error('Hosted mode requires APP_PUBLIC_URL to be an HTTPS origin without a path or credentials.');
+  }
+  const connection = new Connection(store, { endpoint: options.endpoint, key: options.key }, hostedMode);
   await connection.load();
   if (!await store.exists('settings.json')) {
     const deployments = options.deployments ? options.deployments.split(',').map(s => s.trim()).filter(Boolean) : DEFAULT_JUDGE_DEPLOYMENTS;
@@ -266,11 +272,18 @@ export async function createApp(options: {
     try { await store.remove(path.join('jobs', `${id}.json`)); }
     finally { changingJobs.delete(id); }
   }
+  app.get('/healthz', (_req, res) => res.status(200).type('text').send('ok'));
   app.use((req, res, next) => {
-    const host = req.headers.host;
-    const allowedHosts = [`127.0.0.1:${options.port ?? 4310}`, `localhost:${options.port ?? 4310}`];
-    if (!host || !allowedHosts.includes(host)) { res.status(403).json({ error: 'Only the local application host is allowed.' }); return; }
-    if (req.headers.origin && req.headers.origin !== `http://${host}`) {
+    const requestHost = req.headers.host?.toLowerCase();
+    const localHosts = [`127.0.0.1:${options.port ?? 4310}`, `localhost:${options.port ?? 4310}`];
+    const allowedHosts = new Set([...localHosts, ...(publicUrl ? [publicUrl.host.toLowerCase()] : [])]);
+    if (!requestHost || !allowedHosts.has(requestHost)) { res.status(403).json({ error: 'This application host is not allowed.' }); return; }
+    const allowedOrigins = new Set([
+      `http://127.0.0.1:${options.port ?? 4310}`,
+      `http://localhost:${options.port ?? 4310}`,
+      ...(publicUrl ? [publicUrl.origin] : []),
+    ]);
+    if (req.headers.origin && !allowedOrigins.has(req.headers.origin)) {
       res.status(403).json({ error: 'Cross-origin requests are not allowed.' }); return;
     }
     if (req.path.startsWith('/api') && req.headers['sec-fetch-site'] === 'cross-site') {
@@ -282,11 +295,22 @@ export async function createApp(options: {
     next();
   });
   app.use(express.json({ limit: '9mb' }));
+  app.use('/api', (req, res, next) => {
+    const managedSettings = new Set([
+      '/connection', '/settings', '/arena/settings', '/studio/connection',
+      '/script-generation/settings',
+    ]);
+    if (hostedMode && ['PUT', 'DELETE'].includes(req.method) && managedSettings.has(req.path)) {
+      res.status(403).json({ error: 'Shared service settings are managed by the administrator.' });
+      return;
+    }
+    next();
+  });
   const folderSorting = new FolderSorting(options.dataDir);
   const batchImport = new BatchImport();
   const arenaImport = new ArenaImport();
-  const studio = await registerStudio(app, store, options.speechFetch);
-  registerScriptGeneration(app, { connection, store, studio, defaultDeployment: options.scriptDeployment, fetchText: options.scriptFetch });
+  const studio = await registerStudio(app, store, options.speechFetch, hostedMode);
+  registerScriptGeneration(app, { connection, store, studio, defaultDeployment: options.scriptDeployment, fetchText: options.scriptFetch, managed: hostedMode });
   const loadReportSummaries = store.jobProjections(job => ({
     history: testHistory(job), arena: summarizeArenaReport(job),
   }));
@@ -323,7 +347,7 @@ export async function createApp(options: {
   app.post('/api/folders/preview', async (req, res) => res.json(await folderSorting.plan(req.body)));
   app.post('/api/folders/apply', async (req, res) => res.json(await folderSorting.apply(req.body)));
   app.get('/api/config', async (_req, res) => res.json({
-    ...await store.settings(), ...connection.status(), runtimeError: queues.scoring.runtimeError, rubric: RUBRIC_VERSION,
+    ...await store.settings(), ...connection.status(), runtimeError: queues.scoring.runtimeError, rubric: RUBRIC_VERSION, hostedMode,
   }));
   app.get('/api/rubrics', (_req, res) => res.json([DEFAULT_RUBRIC, ...rubrics]));
   app.post('/api/rubrics', async (req, res) => {

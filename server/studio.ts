@@ -13,6 +13,7 @@ import { localScriptPaths } from './scriptSourcePaths.js';
 import { realDirectory } from './localDirectory.js';
 import { STUDIO_SYNTHESIS_BATCH_SIZE, studioClipSchema, studioLocaleCodeSchema, studioPlanRequestSchema, studioVoiceSchema, validStudioName, type StudioCell, type StudioPlan, type StudioPlanRequest, type StudioRun, type StudioVoice } from '../shared/studio.js';
 import { studioVoiceLocales } from '../shared/studioVoices.js';
+import { speechRegionGroup, speechRegionGroups } from '../shared/speechRegions.js';
 import { studioExpressionMarkup, studioSsml } from '../shared/studioSsml.js';
 
 export { studioSsml };
@@ -118,12 +119,14 @@ const savedRunSchema = z.object({
 });
 
 function speechBase(credentials: SpeechCredentials): string {
-  if (!credentials.endpoint) return `https://${credentials.region}.tts.speech.microsoft.com`;
+  const { ttsDomain, resourceDomain } = speechRegionGroup(credentials.region) ?? speechRegionGroups[0];
+  if (!credentials.endpoint) return `https://${credentials.region}.${ttsDomain}`;
   let url: URL;
   try { url = new URL(credentials.endpoint); } catch { throw new Error('Enter a valid Azure Speech resource endpoint.'); }
-  if (url.protocol !== 'https:' || !/^[a-z0-9-]+\.cognitiveservices\.azure\.com$/i.test(url.hostname) ||
+  const [resource, ...domain] = url.hostname.split('.');
+  if (url.protocol !== 'https:' || !/^[a-z0-9-]+$/i.test(resource) || domain.join('.') !== resourceDomain ||
       url.port || url.username || url.password || (url.pathname !== '/' && url.pathname !== '') || url.search || url.hash)
-    throw new Error('The custom endpoint must be an HTTPS Azure cognitiveservices.azure.com resource root.');
+    throw new Error(`The custom endpoint must be an HTTPS Azure ${resourceDomain} resource root for the selected region's cloud.`);
   return `${url.origin}/tts`;
 }
 
@@ -185,9 +188,10 @@ export class AzureVoicesStudio {
   private executing = new Set<string>();
   private finalizing = new Set<string>();
   private starting = false;
-  constructor(private store: Store, private fetcher: typeof fetch = fetch) {}
+  constructor(private store: Store, private fetcher: typeof fetch = fetch, private managed = false) {}
 
   async load() {
+    if (this.managed) return;
     if (await this.store.exists('speech-connection.json')) {
       const saved = storedSchema.parse(await this.store.read('speech-connection.json'));
       const credentials = { region: saved.region, endpoint: saved.endpoint, key: await protectKey(saved.protectedKey, 'unprotect') };
@@ -217,16 +221,23 @@ export class AzureVoicesStudio {
   status() {
     const env = { region: process.env.AZURE_SPEECH_REGION ?? '', endpoint: process.env.AZURE_SPEECH_ENDPOINT ?? '', key: process.env.AZURE_SPEECH_KEY ?? '' };
     const value = this.saved ?? env;
-    return { region: value.region, endpoint: value.endpoint, configured: !!(value.region && value.key), source: this.saved ? 'saved' : value.key ? 'environment' : 'none', defaultOutput: path.join(os.homedir(), 'Music', 'Azure Voices') };
+    return {
+      region: value.region, endpoint: value.endpoint, configured: !!(value.region && value.key),
+      source: this.saved ? 'saved' : value.key ? 'environment' : 'none',
+      defaultOutput: this.managed ? this.store.root : path.join(os.homedir(), 'Music', 'Azure Voices'),
+    };
   }
-  async save(input: unknown) {
+  private draftCredentials(input: unknown): SpeechCredentials {
     const value = speechConnectionSchema.parse(input);
     const old = this.saved ?? { region: process.env.AZURE_SPEECH_REGION ?? '', endpoint: process.env.AZURE_SPEECH_ENDPOINT ?? '', key: process.env.AZURE_SPEECH_KEY ?? '' };
     const key = value.apiKey || ((value.region === old.region && value.endpoint === old.endpoint) ? old.key : '');
     if (!key) throw new Error('Enter a Speech key when configuring a new resource.');
-    const next = { region: value.region, endpoint: value.endpoint, key };
+    return { region: value.region, endpoint: value.endpoint, key };
+  }
+  async save(input: unknown) {
+    const next = this.draftCredentials(input);
     speechBase(next);
-    const protectedKey = await protectKey(key, 'protect');
+    const protectedKey = await protectKey(next.key, 'protect');
     await this.store.save('speech-connection.json', { region: next.region, endpoint: next.endpoint, protectedKey });
     this.saved = next;
     this.invalidateConnection();
@@ -242,24 +253,33 @@ export class AzureVoicesStudio {
     if (!refresh && this.catalog.length && Date.now() - this.catalogTime < 24 * 3600_000) return this.catalog;
     const connection = this.current();
     const generation = this.connectionGeneration;
-    let response: Response;
-    try { response = await this.fetcher(`${speechBase(connection)}/cognitiveservices/voices/list`, {
-      headers: { 'Ocp-Apim-Subscription-Key': connection.key }, signal: AbortSignal.timeout(30000), redirect: 'error',
-    }); } catch {
+    let parsed: StudioVoice[];
+    try { parsed = await this.fetchVoices(connection); } catch (error) {
       this.checkConnectionGeneration(generation);
-      throw new Error('Could not reach Azure Speech. Check the region, endpoint and network.');
+      throw error;
     }
     this.checkConnectionGeneration(generation);
-    if (!response.ok) throw new Error(`Azure Speech voice list failed (HTTP ${response.status}). Check the key, region and resource permissions.`);
-    const body: unknown = await response.json();
-    this.checkConnectionGeneration(generation);
-    const parsed = z.array(studioVoiceSchema).refine(items =>
-      new Set(items.map(item => item.ShortName.toLowerCase())).size === items.length, 'Azure returned duplicate voice ShortNames.').parse(body);
     this.catalog = parsed;
     this.catalogTime = Date.now();
     this.catalogGeneration++;
     this.plans.clear();
     return this.catalog;
+  }
+  async previewVoices(input: unknown): Promise<StudioVoice[]> {
+    return this.fetchVoices(this.draftCredentials(input));
+  }
+  private async fetchVoices(connection: SpeechCredentials): Promise<StudioVoice[]> {
+    const base = speechBase(connection);
+    let response: Response;
+    try { response = await this.fetcher(`${base}/cognitiveservices/voices/list`, {
+      headers: { 'Ocp-Apim-Subscription-Key': connection.key }, signal: AbortSignal.timeout(30000), redirect: 'error',
+    }); } catch {
+      throw new Error('Could not reach Azure Speech. Check the region, endpoint and network.');
+    }
+    if (!response.ok) throw new Error(`Azure Speech voice list failed (HTTP ${response.status}). Check the key, region and resource permissions.`);
+    const body: unknown = await response.json();
+    return z.array(studioVoiceSchema).refine(items =>
+      new Set(items.map(item => item.ShortName.toLowerCase())).size === items.length, 'Azure returned duplicate voice ShortNames.').parse(body);
   }
   async readPaths(paths: string[]) {
     const results: { name: string; script?: ReturnType<typeof parseStudioScript>['script']; warnings?: string[]; error?: string }[] = [];
@@ -612,13 +632,20 @@ export class AzureVoicesStudio {
   }
 }
 
-export async function registerStudio(app: Express, store: Store, fetcher?: typeof fetch) {
-  const studio = new AzureVoicesStudio(store, fetcher);
+export async function registerStudio(app: Express, store: Store, fetcher?: typeof fetch, managed = false) {
+  const studio = new AzureVoicesStudio(store, fetcher, managed);
   await studio.load();
   app.get('/api/studio/connection', (_req, res) => res.json(studio.status()));
   app.put('/api/studio/connection', async (req, res) => res.json(await studio.save(req.body)));
   app.delete('/api/studio/connection', async (_req, res) => res.json(await studio.clear()));
   app.get('/api/studio/voices', async (req, res) => res.json(await studio.voices(req.query.refresh === '1')));
+  app.post('/api/studio/voices/preview', async (req, res) => {
+    if (managed) {
+      res.status(403).json({ error: 'Shared service settings are managed by the administrator.' });
+      return;
+    }
+    res.json(await studio.previewVoices(req.body));
+  });
   app.post('/api/studio/scripts', (req, res) => {
     const input = z.object({ name: z.string().max(100), text: z.string().max(2_000_000) }).strict().parse(req.body);
     res.json(parseStudioScript(input.name, input.text));

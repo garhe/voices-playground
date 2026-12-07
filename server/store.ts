@@ -3,7 +3,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { type Job, type Settings, type StoredClip } from '../shared/domain.js';
 
-const SAVE_LOG_LIMIT = 1024 * 1024;
+const DIAGNOSTIC_LOG_LIMIT = 1024 * 1024;
 const errorCode = (error: unknown) => {
   const code = error instanceof Error && 'code' in error ? error.code : undefined;
   return typeof code === 'string' && /^[A-Z0-9_]{1,32}$/.test(code) ? code : 'UNKNOWN';
@@ -13,6 +13,15 @@ type SaveDiagnostic = { jobId: string } & (
   | ({ event: 'queue-paused' | 'queue-save-retry' } & QueueSaveState)
 );
 type QueueSaveState = { phase: 'starting' } | { phase: 'running'; checkpoint: 'saved' | 'memory-only' };
+export type RecordingDiagnosticContext = {
+  locale: string; agentGender?: 'female' | 'male'; runId?: string;
+  batch?: number; domain?: string; attempt?: number;
+  fallback?: true;
+  stage: 'prepare' | 'checkpoint-read' | 'provider' | 'validation' | 'checkpoint-save' | 'result';
+  provider?: { api: 'chat' | 'responses'; azureStatus?: number; azureRequestId?: string };
+};
+type RecordingDiagnostic = RecordingDiagnosticContext & { requestId: string; reason: string };
+type RecordingDiagnosticEvent = 'generation-failed' | 'content-filter-fallback';
 
 export class Store {
   private writes: Promise<void> = Promise.resolve();
@@ -33,18 +42,24 @@ export class Store {
     }
   }
   private logSaveDiagnostic(entry: SaveDiagnostic) {
+    return this.logDiagnostic('save-diagnostics.jsonl', entry);
+  }
+  recordRecordingDiagnostic(event: RecordingDiagnosticEvent, entry: RecordingDiagnostic) {
+    return this.logDiagnostic('recording-diagnostics.jsonl', { event, ...entry });
+  }
+  private logDiagnostic(name: string, entry: SaveDiagnostic | (RecordingDiagnostic & { event: RecordingDiagnosticEvent })) {
     const line = JSON.stringify({ timestamp: new Date().toISOString(), pid: process.pid, ...entry });
-    const file = path.join(this.root, 'save-diagnostics.jsonl');
+    const file = path.join(this.root, name);
     this.diagnosticWrites = this.diagnosticWrites.then(async () => {
       try {
         const info = await stat(file).catch(error => {
           if (errorCode(error) !== 'ENOENT') throw error;
           return undefined;
         });
-        if (info && info.size >= SAVE_LOG_LIMIT) await rename(file, `${file}.1`);
+        if (info && info.size >= DIAGNOSTIC_LOG_LIMIT) await rename(file, `${file}.1`);
         await appendFile(file, `${line}\n`, { mode: 0o600 });
       } catch (error) {
-        console.error(`Could not write save diagnostics (${errorCode(error)}): ${line}`);
+        console.error(`Could not write ${name} (${errorCode(error)}): ${line}`);
       }
     });
     return this.diagnosticWrites;

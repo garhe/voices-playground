@@ -28,6 +28,7 @@ import type { BatchPreview, BatchTest } from '../shared/batch';
 import { BatchEvaluation } from './BatchEvaluation';
 import { AzureVoicesStudio } from './AzureVoicesStudio';
 import { ScriptGeneration } from './ScriptGeneration';
+import { ScriptRequestHistory } from './ScriptRequestHistory';
 import { VoiceArena } from './VoiceArena';
 import type { ArenaData, ArenaPreview, ArenaSettings, ArenaReference } from '../shared/arena';
 import { AzureSettingsHeading, azureSettingsStatus, SpeechConnectionSettings, TextDeploymentSettings, useAzureSetting, type AzureSettingsTarget } from './AzureSettings';
@@ -37,8 +38,8 @@ import { prepareEvaluationClips } from './evaluation';
 import { EvaluationProgress } from './EvaluationProgress';
 import { useTableSort } from './TableSort';
 
-type Config = Settings & ConnectionStatus & { rubric: string; arenaProfile?: Profile };
-type WorkspaceTab = 'setup' | 'results' | 'sorting' | 'studio' | 'scripts' | 'arena-new' | 'arena-scorecard' | 'arena-details' | 'arena-report';
+type Config = Settings & ConnectionStatus & { rubric: string; hostedMode: boolean; arenaProfile?: Profile };
+type WorkspaceTab = 'setup' | 'results' | 'sorting' | 'studio' | 'scripts' | 'script-history' | 'arena-new' | 'arena-scorecard' | 'arena-details' | 'arena-report';
 const DEFAULT_WORKSPACE_TAB = 'arena-new';
 type History = TestHistory;
 type ArenaReuseRequest = { job: Job };
@@ -413,6 +414,7 @@ export function EvaluationWorkbench({ arenaMode = false, onConfigure, onBusyChan
   const initialTab = arenaMode ? 'setup' : DEFAULT_WORKSPACE_TAB;
   const [tab, setTab] = useState<WorkspaceTab | 'settings'>(initialTab);
   const [returnTab, setReturnTab] = useState<WorkspaceTab>(initialTab);
+  const [scriptRequestId, setScriptRequestId] = useState<string>();
   const [settingsTarget, setSettingsTarget] = useState<AzureSettingsTarget>();
   const speechSettings = useAzureSetting<StudioSpeechStatus>(api, '/api/studio/connection');
   const textSettings = useAzureSetting<ScriptDeploymentSettings>(api, '/api/script-generation/settings');
@@ -546,9 +548,10 @@ export function EvaluationWorkbench({ arenaMode = false, onConfigure, onBusyChan
     const configuration = await api<Config>('/api/config', undefined, 'GET', signal);
     if (!arenaMode) return configuration;
     const settings = await api<ArenaSettings>('/api/arena/settings', undefined, 'GET', signal);
-    return { ...configuration, judges: settings.judges, arenaProfile: settings.profile };
+    return { ...configuration, judges: configuration.hostedMode ? configuration.judges : settings.judges, arenaProfile: settings.profile };
   }
   async function savePanel(evaluation = profile, judges = config?.judges) {
+    if (config?.hostedMode) return;
     if (!judges) throw new Error('Wait for the judging panel to load.');
     await api(arenaMode ? '/api/arena/settings' : '/api/settings', { judges, ...(arenaMode ? { profile: evaluation } : {}) }, 'PUT');
   }
@@ -847,6 +850,7 @@ export function EvaluationWorkbench({ arenaMode = false, onConfigure, onBusyChan
   const nextUnreviewed = profile.speakerMode !== 'automatic' ? included.find(recording => !recordingReviewed(recording, profile.scope)) : undefined;
   const plannedInputs = savedClips ? savedClips.filter(c => c.include).length : inputCount(included, profile.scope, profile.speakerMode);
   const isScoring = tab === 'setup' || tab === 'results';
+  const isScripts = tab === 'scripts' || tab === 'script-history';
   const isArena = tab === 'arena-new' || tab === 'arena-scorecard' || tab === 'arena-details' || tab === 'arena-report';
   const visibleNotice = notice && (!noticeWorkspace ||
     noticeWorkspace === (arenaMode || isArena ? 'arena' : isScoring ? 'scoring' : undefined));
@@ -856,8 +860,9 @@ export function EvaluationWorkbench({ arenaMode = false, onConfigure, onBusyChan
   const targetGuidanceId = arenaMode ? 'arena-target-style-guidance' : 'target-style-guidance';
   const Main = arenaMode ? 'div' : 'main';
   const workspaceTitle = tab === 'sorting' ? 'Folder Sorting' : tab === 'studio' ? 'Azure Voices Studio'
-    : tab === 'scripts' ? 'Script Generation' : isArena ? `Voice Arena / ${tab === 'arena-new' ? 'New test' : tab === 'arena-details' ? 'Detailed reports' : tab === 'arena-report' ? 'Test report' : 'Scorecard'}` : tab === 'settings' ? 'Azure Settings' : 'Voices Scoring';
+    : isScripts ? 'Script Generation' : isArena ? `Voice Arena / ${tab === 'arena-new' ? 'New test' : tab === 'arena-details' ? 'Detailed reports' : tab === 'arena-report' ? 'Test report' : 'Scorecard'}` : tab === 'settings' ? 'Azure Settings' : 'Voices Scoring';
   const scoringPage = tab === 'setup' ? 'Evaluation setup' : showTestList ? 'Test Reports' : 'Test details';
+  const scriptPage = tab === 'scripts' ? 'Script tools' : scriptRequestId ? 'Request details' : 'Request history';
   const runtimeNotice = (isArena ? queues.arena?.runtimeError : isScoring ? queues.scoring?.runtimeError : undefined) ?? '';
   async function changeQueue(workspace: EvaluationWorkspace, command: 'pause' | 'start') {
     const state = await api<TestQueueState>(`/api/queue/${command}?workspace=${workspace}`, command === 'start' ? { consent: true } : {});
@@ -894,7 +899,13 @@ export function EvaluationWorkbench({ arenaMode = false, onConfigure, onBusyChan
           <button className={`nav ${tab === 'results' ? 'active' : ''}`} aria-current={tab === 'results' ? 'page' : undefined} disabled={!!busy} onClick={() => { setShowTestList(true); setEditingTest(undefined); setTab('results'); }}><span>02</span> Test Reports</button>
         </div>}
         <button className={`nav ${tab === 'studio' ? 'active' : ''}`} aria-label="Azure Voices Studio" aria-current={tab === 'studio' ? 'page' : undefined} disabled={navigationBusy} onClick={() => setTab('studio')}><span aria-hidden="true">AV</span> Azure Voices Studio</button>
-        <button className={`nav ${tab === 'scripts' ? 'active' : ''}`} aria-label="Script Generation" aria-current={tab === 'scripts' ? 'page' : undefined} disabled={navigationBusy} onClick={() => setTab('scripts')}><span aria-hidden="true">SG</span> Script Generation</button>
+        <button className={`nav ${isScripts ? 'active' : ''}`} aria-label="Script Generation" aria-expanded={isScripts} disabled={navigationBusy} onClick={() => { if (!isScripts) setTab('scripts'); }}><span aria-hidden="true">SG</span> Script Generation</button>
+        {isScripts && <div className="scoring-nav" role="group" aria-label="Script Generation pages">
+          <button className={`nav ${tab === 'scripts' ? 'active' : ''}`} aria-current={tab === 'scripts' ? 'page' : undefined}
+            disabled={navigationBusy} onClick={() => setTab('scripts')}><span>01</span> Script tools</button>
+          <button className={`nav ${tab === 'script-history' ? 'active' : ''}`} aria-current={tab === 'script-history' ? 'page' : undefined}
+            disabled={navigationBusy} onClick={() => { setScriptRequestId(undefined); setTab('script-history'); }}><span>02</span> Request history</button>
+        </div>}
         <button className={`nav ${tab === 'sorting' ? 'active' : ''}`} aria-label="Folder Sorting" aria-current={tab === 'sorting' ? 'page' : undefined} disabled={navigationBusy} onClick={() => setTab('sorting')}><span aria-hidden="true">FS</span> Folder Sorting</button>
       </nav>
       {isScoring && <section className="sidebar-history" aria-labelledby="recent-evaluations-heading">
@@ -913,7 +924,7 @@ export function EvaluationWorkbench({ arenaMode = false, onConfigure, onBusyChan
       </section>}
     </aside>}
     <Main className={tab === 'setup' && setupMode === 'single' ? 'setup-workspace' : undefined}>
-      {!arenaMode && <header className="topbar"><span>{workspaceTitle}{isScoring && <> <b>/</b> {scoringPage}</>}</span><div className="topbar-actions">
+      {!arenaMode && <header className="topbar"><span>{workspaceTitle}{isScoring && <> <b>/</b> {scoringPage}</>}{isScripts && <> <b>/</b> {scriptPage}</>}</span><div className="topbar-actions">
         {tab !== 'settings' && <button className="secondary" disabled={navigationBusy} onClick={() => openAzureSettings()}>Azure Settings</button>}
         <ThemePicker />
       </div></header>}
@@ -987,7 +998,10 @@ export function EvaluationWorkbench({ arenaMode = false, onConfigure, onBusyChan
           onStarted={async value => openTest(testHistory(value))} />}
         onOpen={id => void action('Opening Arena report', () => openTest({ id }))} /></div>
       <div hidden={tab !== 'scripts'}><ScriptGeneration request={api} active={tab === 'scripts'} connected={!!textSettings.value?.foundry || config?.configured}
-        speechConfigured={speechSettings.value?.configured} deployment={textSettings.value?.deployment} onConfigure={openAzureSettings} /></div></>}
+        speechConfigured={speechSettings.value?.configured} deployment={textSettings.value?.deployment} onConfigure={openAzureSettings}
+        onShowDetails={id => { setScriptRequestId(id); setTab('script-history'); }} /></div>
+      <div hidden={tab !== 'script-history'}><ScriptRequestHistory request={api} active={tab === 'script-history'}
+        selectedId={scriptRequestId} onSelect={setScriptRequestId} /></div></>}
       {tab === 'settings' && <section className="azure-settings-page" aria-labelledby="azure-settings-title">
         <div className="page-title"><h1 id="azure-settings-title" tabIndex={-1}>Azure Settings</h1>
           <button className="secondary" disabled={!!busy} onClick={() => setTab(returnTab)}>Back to workspace</button>
@@ -995,36 +1009,44 @@ export function EvaluationWorkbench({ arenaMode = false, onConfigure, onBusyChan
         <section className="card" aria-labelledby="azure-openai">
           <AzureSettingsHeading id="azure-openai" title="Azure OpenAI connection"
             status={config && azureSettingsStatus(config.configured, config.connectionSource)} />
-          {config ? <AzureConnection config={config} busy={!!busy} onAction={action} onSaved={status => setConfig(previous => previous ? { ...previous, ...status } : previous)} />
+          {config?.hostedMode ? <p className="hint">This shared connection is managed by the administrator. {config.configured ? `Azure OpenAI is configured for ${config.endpoint}.` : 'Azure OpenAI is not configured.'}</p>
+            : config ? <AzureConnection config={config} busy={!!busy} onAction={action} onSaved={status => setConfig(previous => previous ? { ...previous, ...status } : previous)} />
             : <p className="hint">Checking Azure OpenAI settings…</p>}
         </section>
         <section className="card" aria-labelledby="azure-realtime">
           <AzureSettingsHeading id="azure-realtime" title="Realtime judge deployments" />
-          <p className="hint">Voices Scoring uses this panel for new evaluations. Enter the names of your Realtime deployments, then test them under Azure OpenAI connection.</p>
-          {config?.judges.map((judge, index) => <div className="judge" key={judge.id}>
+          <p className="hint">{config?.hostedMode ? 'The shared deployment panel is managed by the administrator.' : 'Voices Scoring uses this panel for new evaluations. Enter the names of your Realtime deployments, then test them under Azure OpenAI connection.'}</p>
+          {config?.judges.map((judge, index) => config.hostedMode
+            ? <p className="judge-summary" key={judge.id}><strong>{judge.name}</strong> · {judge.deployment}</p>
+            : <div className="judge" key={judge.id}>
             <span className="judge-avatar">{index + 1}</span>
             <div className="judge-fields"><label>Judge name<input value={judge.name} maxLength={80} disabled={!!busy} onChange={e => setConfig({ ...config, judges: config.judges.map(j => j.id === judge.id ? { ...j, name: e.target.value } : j) })} /></label>
               <label>Azure deployment name<input value={judge.deployment} maxLength={120} disabled={!!busy} onChange={e => setConfig({ ...config, judges: config.judges.map(j => j.id === judge.id ? { ...j, deployment: e.target.value } : j) })} /></label></div>
             <button className="icon-button" aria-label={`Remove ${judge.name}`} disabled={!!busy || config.judges.length === 1} onClick={() => setConfig({ ...config, judges: config.judges.filter(j => j.id !== judge.id) })}>×</button>
           </div>)}
-          <div className="button-row"><button className="secondary" disabled={!!busy || !config} onClick={() => setConfig(previous => previous ? { ...previous, judges: appendJudge(previous.judges) } : previous)}>+ Add judge</button>
+          {!config?.hostedMode && <div className="button-row"><button className="secondary" disabled={!!busy || !config} onClick={() => setConfig(previous => previous ? { ...previous, judges: appendJudge(previous.judges) } : previous)}>+ Add judge</button>
             <button className="secondary" disabled={!config || !!busy} onClick={() => void action('Saving panel', async () => {
               await savePanel(); await refresh();
               setNotice('Judging panel saved as the default for new evaluations. Existing tests keep their original panel.');
             })}>Save panel as default</button></div>
-          <p className="hint">Each added judge increases Azure usage and concurrent requests; deployment quotas still apply. Use actual deployment names, not model display names.</p>
+          }
+          {!config?.hostedMode && <p className="hint">Each added judge increases Azure usage and concurrent requests; deployment quotas still apply. Use actual deployment names, not model display names.</p>}
         </section>
         <section className="card" aria-labelledby="azure-text">
           <AzureSettingsHeading id="azure-text" title="Script text deployment"
             status={textSettings.value && azureSettingsStatus(!!textSettings.value.deployment, textSettings.value.source)} />
-          {textSettings.value ? <TextDeploymentSettings request={api} settings={textSettings.value} busy={!!busy} onAction={action} onSaved={textSettings.setValue} />
+          {config?.hostedMode ? <p className="hint">{textSettings.value?.deployment ? `Shared text deployment: ${textSettings.value.deployment}.` : 'The shared text deployment is not configured.'} Managed by the administrator.</p>
+            : !config ? <p className="hint">Checking hosting mode and text deployment…</p>
+            : textSettings.value ? <TextDeploymentSettings request={api} settings={textSettings.value} busy={!!busy} onAction={action} onSaved={textSettings.setValue} />
             : textSettings.error ? <div role="alert"><p>{textSettings.error}</p><button className="secondary" onClick={textSettings.retry}>Retry loading text deployment</button></div>
             : <p className="hint">Checking saved text deployment…</p>}
         </section>
         <section className="card" aria-labelledby="azure-speech">
           <AzureSettingsHeading id="azure-speech" title="Azure Speech connection"
             status={speechSettings.value && azureSettingsStatus(speechSettings.value.configured, speechSettings.value.source, speechSettings.value.region)} />
-          {speechSettings.value ? <SpeechConnectionSettings request={api} status={speechSettings.value} busy={!!busy} onAction={action} onSaved={speechSettings.setValue} />
+          {config?.hostedMode ? <p className="hint">{speechSettings.value?.configured ? `Shared Azure Speech is configured for ${speechSettings.value.region}.` : 'Azure Speech is not configured.'} Managed by the administrator.</p>
+            : !config ? <p className="hint">Checking hosting mode and Azure Speech settings…</p>
+            : speechSettings.value ? <SpeechConnectionSettings request={api} status={speechSettings.value} busy={!!busy} onAction={action} onSaved={speechSettings.setValue} />
             : speechSettings.error ? <div role="alert"><p>{speechSettings.error}</p><button className="secondary" onClick={speechSettings.retry}>Retry loading Speech settings</button></div>
             : <p className="hint">Checking Azure Speech settings…</p>}
         </section>
@@ -1125,11 +1147,11 @@ export function EvaluationWorkbench({ arenaMode = false, onConfigure, onBusyChan
           <details className="card setup-section" open={panelOpen} data-step="panel" onToggle={event => setPanelOpen(event.currentTarget.open)}><summary><span>02 · Your judging panel</span><small>{config?.judges.length ?? 0} judges · {config?.configured ? 'Azure configured' : 'Azure setup required'}</small></summary><div className="setup-section-content">
             {arenaMode && <>
               <p className="hint">This panel is saved independently from Voices Scoring.</p>
-              {config?.judges.map(judge => <div className="judge" key={judge.id}><div className="judge-fields">
+              {!config?.hostedMode && config?.judges.map(judge => <div className="judge" key={judge.id}><div className="judge-fields">
                 <label>Arena judge name<input value={judge.name} maxLength={80} disabled={!!busy} onChange={event => setConfig({ ...config, judges: config.judges.map(item => item.id === judge.id ? { ...item, name: event.target.value } : item) })} /></label>
                 <label>Arena deployment name<input value={judge.deployment} maxLength={120} disabled={!!busy} onChange={event => setConfig({ ...config, judges: config.judges.map(item => item.id === judge.id ? { ...item, deployment: event.target.value } : item) })} /></label>
               </div><button className="secondary" disabled={!!busy || config.judges.length === 1} onClick={() => setConfig({ ...config, judges: config.judges.filter(item => item.id !== judge.id) })}>Remove</button></div>)}
-              <div className="button-row">
+              {!config?.hostedMode && <div className="button-row">
                 <button className="secondary" disabled={!!busy || !config} onClick={() => setConfig(previous => previous ? { ...previous, judges: appendJudge(previous.judges) } : previous)}>Add Arena judge</button>
                 <button className="secondary" disabled={!!busy || !config} onClick={() => void action('Copying Scoring panel', async () => {
                   const scoring = await api<Config>('/api/config'); setConfig(previous => previous ? { ...previous, judges: scoring.judges } : previous);
@@ -1137,7 +1159,7 @@ export function EvaluationWorkbench({ arenaMode = false, onConfigure, onBusyChan
                 <button className="secondary" disabled={!!busy || !config} onClick={() => void action('Saving Arena settings', async () => {
                   await savePanel(); setNotice('Arena panel and evaluation settings saved. Scoring defaults are unchanged.');
                 })}>Save Arena settings</button>
-              </div>
+              </div>}
             </>}
             <p className="hint">{config?.configured ? 'The evaluation uses the Realtime deployments listed below.' : 'Configure Azure OpenAI before running an evaluation.'}</p>
             {!!config?.judges.length && <ul className="judge-summary">{config.judges.map(judge => <li key={judge.id}><strong>{judge.name}</strong> · {judge.deployment || 'Deployment required'}</li>)}</ul>}

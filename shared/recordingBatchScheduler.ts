@@ -1,4 +1,4 @@
-import { RECORDING_BATCH_START_CONCURRENCY } from '../shared/recordingScript.js';
+import { RECORDING_BATCH_START_CONCURRENCY } from './recordingScript.js';
 
 function isRetryable(error: unknown): error is Error & { status: number; retryAfterMs?: number } {
   return error instanceof Error && 'status' in error && typeof error.status === 'number'
@@ -21,6 +21,7 @@ export class RecordingBatchScheduler {
   private probeAfter = 0;
   private epoch = 0;
   private closed = false;
+  private paused = false;
   private timer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly ceiling: number, private readonly onChange: (limit: number, cooldownUntil: number) => void,
@@ -45,6 +46,11 @@ export class RecordingBatchScheduler {
     this.closed = true;
     clearTimeout(this.timer);
     for (const queued of this.queue.splice(0)) queued.reject(new Error('Recording batch scheduling stopped.'));
+  }
+
+  setPaused(paused: boolean) {
+    this.paused = paused;
+    this.drain();
   }
 
   private retryDelay(attempt: number, providerDelay = 0) {
@@ -103,7 +109,7 @@ export class RecordingBatchScheduler {
 
   private drain() {
     clearTimeout(this.timer);
-    if (this.closed) return;
+    if (this.closed || this.paused) return;
     const now = Date.now();
     const wait = this.cooldownUntil - now;
     if (wait > 0) {

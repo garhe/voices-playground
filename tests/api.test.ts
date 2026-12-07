@@ -13,6 +13,53 @@ import { createServer, request as httpRequest } from 'node:http';
 
 const profile = { ...baseProfile, target: 'Warm, calm and conversational.' };
 
+test('hosted mode accepts only its configured HTTPS origin and locks shared settings', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'voice-workbench-hosted-'));
+  const server = createServer(); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const address = server.address(); assert.ok(address && typeof address !== 'string');
+  const backend = await createApp({
+    dataDir: root, port: address.port, host: '0.0.0.0', publicUrl: 'https://voices.example.com',
+    hostedMode: true, endpoint: 'https://example.openai.azure.com', key: 'synthetic-hosted-key',
+  });
+  backend.app.use(backend.errors); server.on('request', backend.app);
+  const request = (route: string, method = 'GET', body?: unknown, host = 'voices.example.com', origin = 'https://voices.example.com') =>
+    new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest({
+        hostname: '127.0.0.1', port: address.port, path: route, method,
+        headers: {
+          host, ...(origin ? { origin } : {}),
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        },
+      }, response => {
+        let text = '';
+        response.setEncoding('utf8');
+        response.on('data', chunk => { text += chunk; });
+        response.on('end', () => resolve({ status: response.statusCode ?? 0, body: text }));
+      });
+      req.on('error', reject);
+      if (body !== undefined) req.write(JSON.stringify(body));
+      req.end();
+    });
+  try {
+    const config = await request('/api/config');
+    assert.equal(config.status, 200);
+    assert.equal(JSON.parse(config.body).hostedMode, true);
+    assert.equal(JSON.parse(config.body).connectionSource, 'environment');
+    assert.equal(JSON.parse(config.body).keyStored, true);
+    assert.equal(config.body.includes('synthetic-hosted-key'), false);
+    for (const route of ['/api/connection', '/api/settings', '/api/arena/settings', '/api/studio/connection', '/api/script-generation/settings']) {
+      assert.equal((await request(route, 'PUT', {})).status, 403, `${route} must be administrator-managed`);
+    }
+    assert.equal((await request('/api/config', 'GET', undefined, 'voices.example.com', 'https://other.example.com')).status, 403);
+    assert.equal((await request('/api/config', 'GET', undefined, 'other.example.com')).status, 403);
+    assert.equal((await request('/healthz', 'GET', undefined, '127.0.0.1')).status, 200);
+  } finally {
+    server.removeListener('request', backend.app);
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('saved recording playback supports byte ranges for seeking without altering stored audio', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'voice-playback-ranges-'));
   const server = createServer(); server.listen(0, '127.0.0.1'); await once(server, 'listening');

@@ -6,9 +6,10 @@ import { DEFAULT_EXPRESSION_TAG_LISTS, type ExpressionTagLists } from '../shared
 import { decodeStudioText, MAX_SCRIPT_FILE_BYTES } from '../shared/scriptSources.js';
 import {
   MAX_TAG_SCRIPT_FILES, scriptHasExpressionTags, type ScriptTagInspection, type ScriptTagRequest,
-  type ScriptTagResult, type ScriptTagSource,
+  type ScriptTagFileDetail, type ScriptTagResult, type ScriptTagSource,
 } from '../shared/scriptTags.js';
 import { checkScriptFile, localScriptPaths } from './scriptSourcePaths.js';
+import { encodeLike } from './scriptTextEncoding.js';
 
 type ChooseStyles = (sentences: string[], allowedStyles: string[]) => Promise<unknown>;
 const styleResult = z.object({ styles: z.array(z.string()) }).strict();
@@ -86,20 +87,26 @@ export async function transformScriptTags(
     hasSpeech(segment) ? segment.replace(/^(\s*)(?=\S)/u, `$1[${tags[index++]}] `) : segment).join(''));
 }
 
-function encodeLike(text: string, source: Buffer): Buffer {
-  if (source[0] === 0xff && source[1] === 0xfe) return Buffer.from(`\uFEFF${text}`, 'utf16le');
-  if (source[0] === 0xfe && source[1] === 0xff) return Buffer.from(`\uFEFF${text}`, 'utf16le').swap16();
-  return Buffer.from(source[0] === 0xef && source[1] === 0xbb && source[2] === 0xbf ? `\uFEFF${text}` : text);
+function tagChanges(original: string, revised: string): ScriptTagFileDetail['changes'] {
+  const before = original.split(/\r\n|\r|\n/u);
+  const after = revised.split(/\r\n|\r|\n/u);
+  if (before.length !== after.length) throw new Error('Tagging changed the line structure. No output was written.');
+  return before.flatMap((line, index) => line === after[index]
+    ? [] : [{ line: index + 1, original: line, revised: after[index] }]);
 }
 
-export async function processScriptTags(input: ScriptTagRequest, signal: AbortSignal, choose?: ChooseStyles): Promise<ScriptTagResult[]> {
+export async function processScriptTags(
+  input: ScriptTagRequest, signal: AbortSignal, choose?: ChooseStyles, onProcessed?: (detail: ScriptTagFileDetail) => void,
+): Promise<ScriptTagResult[]> {
   const suffix = input.action === 'add' ? '_Tags' : '_NoTags';
   const nameFor = (name: string) => `${name.replace(/\.txt$/i, '')}${suffix}.txt`;
   const edit = (text: string) => transformScriptTags(text, input.action, input.tagLists ?? DEFAULT_EXPRESSION_TAG_LISTS, signal, choose);
   if (input.source.type === 'text') {
     const { name, text } = input.source;
     if (Buffer.byteLength(text) > MAX_SCRIPT_FILE_BYTES) throw new Error('Choose a script of at most 2 MB.');
-    return [{ source: name, name: nameFor(name), text: await edit(text) }];
+    const output = await edit(text);
+    onProcessed?.({ source: name, changes: tagChanges(text, output) });
+    return [{ source: name, name: nameFor(name), text: output }];
   }
   const sources = new Map<string, { name: string; error?: string }>();
   for await (const entry of localScriptPaths(input.source.paths, name => !name.toLowerCase().endsWith(`${suffix.toLowerCase()}.txt`))) {
@@ -113,12 +120,18 @@ export async function processScriptTags(input: ScriptTagRequest, signal: AbortSi
     signal.throwIfAborted();
     const name = nameFor(path.basename(entry.name));
     const destination = path.join(path.dirname(entry.name), name);
-    if (entry.error) { results.push({ source: entry.name, name, error: entry.error }); continue; }
+    if (entry.error) {
+      results.push({ source: entry.name, name, error: entry.error });
+      onProcessed?.({ source: entry.name, error: entry.error, changes: [] });
+      continue;
+    }
     try {
       await checkScriptFile(entry.name);
       const bytes = await readFile(entry.name, { signal });
       if (bytes.length > MAX_SCRIPT_FILE_BYTES) throw new Error('Choose a .txt file of at most 2 MB.');
-      const output = await edit(decodeStudioText(bytes));
+      const original = decodeStudioText(bytes);
+      const output = await edit(original);
+      const changes = tagChanges(original, output);
       signal.throwIfAborted();
       await checkScriptFile(entry.name);
       const temp = path.join(path.dirname(entry.name), `.script-tags-${randomUUID()}.tmp`);
@@ -131,11 +144,13 @@ export async function processScriptTags(input: ScriptTagRequest, signal: AbortSi
         await link(temp, destination);
       } finally { await unlink(temp); }
       results.push({ source: entry.name, name, path: destination });
+      onProcessed?.({ source: entry.name, path: destination, changes });
     } catch (error) {
       signal.throwIfAborted();
       const message = error instanceof Error && 'code' in error && error.code === 'EEXIST'
         ? 'The output already exists. It was not overwritten.' : error instanceof Error ? error.message : 'Could not process the script.';
       results.push({ source: entry.name, name, error: message });
+      onProcessed?.({ source: entry.name, error: message, changes: [] });
     }
   }
   return results;
